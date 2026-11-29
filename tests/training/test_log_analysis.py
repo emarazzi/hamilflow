@@ -683,10 +683,13 @@ def test_running_stage_does_not_count_towards_convergence(tmp_path):
 
 
 def test_overfitting_is_flagged_when_val_over_train_grows(tmp_path):
-    path = stepped_log(tmp_path / "over.log", [1.0, 1.0], train=[1.0, 0.5])
+    # val/train grew in two completed stages: overfitting (one stage alone is not enough, see below)
+    path = stepped_log(tmp_path / "over.log", [1.0, 1.0, 1.0, 1.0], train=[1.0, 0.5, 0.45, 0.44])
     assert analyze_training_logs([path]).members[0].overfitting
-    path = stepped_log(tmp_path / "fine.log", [1.0, 1.0], train=[1.0, 0.9])
+    path = stepped_log(tmp_path / "fine.log", [1.0, 1.0, 1.0, 1.0], train=[1.0, 0.9, 0.95, 0.9])
     assert not analyze_training_logs([path]).members[0].overfitting
+    path = stepped_log(tmp_path / "once.log", [1.0, 1.0, 1.0, 1.0], train=[1.0, 0.5, 0.95, 0.9])
+    assert not analyze_training_logs([path]).members[0].overfitting  # grew in one stage only
 
 
 # ---------------------------------- analysis ----------------------------------
@@ -1017,3 +1020,47 @@ def test_numbering_that_does_not_continue_falls_back_on_the_scale_with_a_warning
                        load_model_type="latest", continuation=KEPT_OPTIMIZER)  # restarts at Epoch 1
     with pytest.warns(UserWarning, match="do not continue those of"):
         assert read_training_curve([first, second]).jobs[1].n_abandoned == 2
+
+
+# ---------------------------------- overfitting: persistent over stages ----------------------------------
+
+
+def _restarted(tmp_path, ratios, stage_len=30):
+    """120 epochs at scale 1 with val/train 0.89, then a new-optimizer restart at half the LR (a divergence
+    restart or a retune) with one stage per entry of ``ratios`` (val/train), the LR halving between them."""
+    train1 = 1e-3 * 0.99 ** np.arange(120)
+    first = write_log(tmp_path / "2026-11-29_10-00-00" / "deepx.log", train1, val=0.89 * train1)
+    n = stage_len * len(ratios)
+    train2 = train1[-1] * 0.99 ** np.arange(1, n + 1)
+    ratio = np.repeat(ratios, stage_len)
+    scale = np.repeat(0.5 ** np.arange(len(ratios)), stage_len)
+    second = write_log(tmp_path / "2026-11-29_11-00-00" / "deepx.log", train2, val=ratio * train2, scale=scale,
+                       lr0="0.0005", continued_from=str(tmp_path / "2026-11-29_10-00-00"),
+                       load_model_type="best", continuation=NEW_OPTIMIZER)
+    return analyze_training_logs([[first, second]]).members[0]
+
+
+def test_one_inflated_stage_after_a_restart_is_not_overfitting(tmp_path):
+    """The cluster's diverge run, round 3: the stage after a divergence restart had val/train 1.21 over its
+    25 epochs (> 1.3 x 0.89) and flagged a member that settled at 1.03 in the next stage and improved 91%."""
+    member = _restarted(tmp_path, [1.21], stage_len=25)
+    assert member.stages[-1].val_over_train > 1.3 * member.stages[0].val_over_train  # one stage: would fire
+    assert not member.overfitting
+    member = _restarted(tmp_path / "b", [1.21, 1.03], stage_len=25)  # the next stage settles
+    assert not member.overfitting
+
+
+def test_overfitting_persisting_over_two_stages(tmp_path):
+    member = _restarted(tmp_path, [1.4, 1.5])
+    assert member.overfitting and member.overfit_stage_index == len(member.stages) - 1
+
+
+def test_a_young_running_stage_does_not_count():
+    from types import SimpleNamespace
+
+    from hamilflow.training.log_analysis import overfit_stages
+    stages = [SimpleNamespace(n_epochs=n, running=r) for n, r in ((50, False), (14, False), (12, False), (5, True))]
+    assert overfit_stages(stages, 20, 2) == [1, 2]  # completed stages count whatever their length
+    stages[-1] = SimpleNamespace(n_epochs=25, running=True)
+    assert overfit_stages(stages, 20, 2) == [2, 3]
+    assert overfit_stages(stages[:1], 20, 2) == []  # only the baseline stage

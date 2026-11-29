@@ -96,8 +96,13 @@ class SupervisorConfig:
     retune_slack: float = 1.5
     # retune when the member's patience is off the pooled suggestion by more than this fraction (the
     # suggestion moves in steps of 5 epochs and with the noise: small differences are not worth an
-    # optimizer reset), or when the suggested rtol is another one
+    # optimizer reset), while its current schedule is still at its first LR (policy._differs)
     retune_threshold: float = 0.5
+    # overfitting: val/train above `overfit` x its first-stage value in the last `overfit_n_stages` stages
+    # (a single stage can be inflated by a restart's transient); the running stage counts from
+    # `overfit_min_epochs` epochs on
+    overfit_min_epochs: int = 20
+    overfit_n_stages: int = 2
 
     # limits. 10 rounds of 2-day jobs are ~8500 epochs, about the default max_epoch (10000)
     max_rounds: int = 10
@@ -139,7 +144,8 @@ class SupervisorConfig:
         for name in positive:
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be > 0, got {getattr(self, name)!r}")
-        for name in ("conv_stages", "divergence_epochs", "max_rounds", "latest_interval"):
+        for name in ("conv_stages", "divergence_epochs", "max_rounds", "latest_interval", "overfit_min_epochs",
+                     "overfit_n_stages"):
             if not (isinstance(getattr(self, name), int) and getattr(self, name) >= 1):
                 raise ValueError(f"{name} must be an integer >= 1, got {getattr(self, name)!r}")
         for name in ("min_epochs_before_rules", "max_divergence_restarts", "max_crash_restarts"):
@@ -173,7 +179,8 @@ class SupervisorConfig:
         default."""
         min_scale = SchedulerConfig.min_learning_rate_scale if self.min_scale is None else self.min_scale
         return {"monitor": self.monitor, "conv_tol": self.conv_tol, "conv_stages": self.conv_stages,
-                "done_scale": self.done_scale, "overfit": self.overfit, "min_scale": min_scale}
+                "done_scale": self.done_scale, "overfit": self.overfit, "min_scale": min_scale,
+                "overfit_min_epochs": self.overfit_min_epochs, "overfit_n_stages": self.overfit_n_stages}
 
     def shared_overrides(self) -> dict:
         """What the supervisor sets in every member's train.toml."""
@@ -351,8 +358,9 @@ def _member_status(member: MemberAnalysis, analysis: TrainingAnalysis, cfg: Supe
         return LiveCheck(MemberStatus.CONVERGED, f"converged since epoch {member.converged_since} "
                                                  f"({member.converged_reason}){note}")
     if member.overfitting:
+        judged = member.stages[member.overfit_stage_index]
         return LiveCheck(MemberStatus.OVERFIT, f"val/train grew from {member.stages[0].val_over_train:.2f} to "
-                                               f"{member.stages[-1].val_over_train:.2f}")
+                                               f"{judged.val_over_train:.2f}")
     reason = _mistuned(member, analysis, cfg)
     if reason:
         return LiveCheck(MemberStatus.MISTUNED, reason)

@@ -37,7 +37,7 @@ Convergence: for every LR stage of each member, the best val loss reached and it
 best of the previous stages. A member is converged when its last ``conv_stages`` completed
 reduced-LR stages each improved the best val loss by less than ``conv_tol``, or when the LR scale
 is down to ``done_scale`` (updates negligible); it is flagged as overfitting when val/train grew by
-more than ``overfit`` x since the first stage. Killing the run at that point is safe with
+more than ``overfit`` x since the first stage in each of the last ``overfit_n_stages`` (2) stages. Killing the run at that point is safe with
 ``data.model_save.best = true``, which keeps the best-val checkpoint.
 """
 import itertools
@@ -208,6 +208,7 @@ class MemberAnalysis:
     # its initial-LR segment is too short to judge (shorter than 2 x max(window, smooth)): left out of
     # the pooled patience scan, where "never reduces" would count it as "later than the end of its log"
     segment_too_short: bool = False
+    overfit_stage_index: int | None = None  # the last stage overfitting was judged on (see overfit_stages)
 
     @property
     def converged(self) -> bool:
@@ -626,8 +627,23 @@ def _replay_mismatch(curve: TrainingCurve, k: int, min_scale: float) -> dict[str
     return mismatch
 
 
-def _convergence(curve, stages, conv_tol, conv_stages, done_scale, overfit):
-    """(epoch since when the member is converged or None, reason or None, overfitting)."""
+def overfit_stages(stages, min_epochs: int, n: int) -> list[int]:
+    """Indices of the last ``n`` stages overfitting is judged on (after the first, the baseline): the
+    completed ones, and the running one once it has ``min_epochs`` epochs."""
+    candidates = [i for i in range(1, len(stages)) if not stages[i].running or stages[i].n_epochs >= min_epochs]
+    return candidates[-n:]
+
+
+def _convergence(curve, stages, conv_tol, conv_stages, done_scale, overfit, overfit_min_epochs=20,
+                 overfit_n_stages=2):
+    """(epoch since when the member is converged or None, reason or None, overfitting, the last stage it
+    was judged on).
+
+    Overfitting: val/train above ``overfit`` x its first-stage value in the last ``overfit_n_stages``
+    stages, not in one only. A single stage can be inflated by the transient of a new-optimizer restart
+    for its whole length (seen on the cluster: 1.21, then 1.15 by the end of the stage after a
+    divergence restart, 1.03 in the next one, and the member improved 91%), while real overfitting
+    persists and grows from stage to stage."""
     done = [s for s in stages if not s.running and s.scale < stages[0].scale]
     flat_since = next(
         (done[j].end for j in range(conv_stages - 1, len(done))
@@ -641,7 +657,10 @@ def _convergence(curve, stages, conv_tol, conv_stages, done_scale, overfit):
         since, reason = flat_since, "flat stages"
     elif low_since is not None:
         since, reason = low_since, f"scale <= {done_scale:g}"
-    return since, reason, stages[-1].val_over_train > overfit * stages[0].val_over_train
+    judged = overfit_stages(stages, overfit_min_epochs, overfit_n_stages)
+    overfitting = len(judged) == overfit_n_stages and all(
+        stages[i].val_over_train > overfit * stages[0].val_over_train for i in judged)
+    return since, reason, bool(overfitting), (judged[-1] if judged else None)
 
 
 def _post_reduction_transients(members: list[MemberAnalysis], monitor: str) -> list[int]:
@@ -694,6 +713,8 @@ def analyze_training_logs(
     conv_stages: int = 2,
     done_scale: float = 1e-3,
     overfit: float = 1.3,
+    overfit_min_epochs: int = 20,
+    overfit_n_stages: int = 2,
     walltime_h: float | None = None,
 ) -> TrainingAnalysis:
     """Analyze the LR reductions and the convergence of an ensemble and suggest patience/cooldown.
@@ -758,7 +779,8 @@ def analyze_training_logs(
             replay_mismatch[f"job {job_log.number}"] = _replay_mismatch(job, job_k, min_scale / job_log.lr_ratio)
 
         stages = lr_stages(curve)
-        since, reason, overfitting = _convergence(curve, stages, conv_tol, conv_stages, done_scale, overfit)
+        since, reason, overfitting, judged = _convergence(curve, stages, conv_tol, conv_stages, done_scale, overfit,
+                                                          overfit_min_epochs, overfit_n_stages)
         members.append(
             MemberAnalysis(
                 curve=curve,
@@ -772,6 +794,7 @@ def analyze_training_logs(
                 converged_since=since,
                 converged_reason=reason,
                 overfitting=overfitting,
+                overfit_stage_index=judged,
                 check_loss=values[:n_const],
                 check_epoch=epochs[:n_const],
                 epochs_per_replay_check=checks_k,
@@ -946,7 +969,7 @@ def format_report(analysis: TrainingAnalysis) -> str:
             verdict = f"not converged ({len(m.reductions)} LR reductions)"
         if m.overfitting:
             verdict += (f" | overfitting? val/train {m.stages[0].val_over_train:.2f} -> "
-                        f"{m.stages[-1].val_over_train:.2f}")
+                        f"{m.stages[m.overfit_stage_index].val_over_train:.2f}")
         lines.append(f"  => {verdict}")
     reductions = [len(m.reductions) for m in members]
     lines.append("")
