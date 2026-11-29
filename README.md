@@ -126,6 +126,11 @@ jobs a time limit well above 900 s plus the start-up (graph loading and JIT take
 
 A non-finite loss always stops the run, whatever the policy; restarting it follows `divergence`.
 
+A retune happens when a member's own live rule finds its patience too large or too small, or when the
+pooled suggestion's patience differs from the member's by more than `retune_threshold` (50 %) **while the
+member's current schedule is still at its first LR**. Once that schedule has reduced the LR it is left
+alone, and a different suggested `rtol` alone is no reason to retune.
+
 **Convergence and floors.** Scales are relative to the cycle's first initial LR. A member is converged when
 its last `conv_stages` (2) completed reduced-LR stages each improved the best val by less than `conv_tol`
 (2 %), **or** when its scale is ≤ `done_scale`. The training floor `min_scale` is read from your

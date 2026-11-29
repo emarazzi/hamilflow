@@ -668,6 +668,18 @@ def _median_first(epochs: list[int | None]) -> float:
     return float(np.median([np.inf if e is None else e for e in epochs]))
 
 
+def pick_suggestion(suggestions: Sequence[PatienceSuggestion], rtol: float) -> PatienceSuggestion | None:
+    """The suggestion at the logs' ``rtol`` if one works there, else at the usable rtol closest to it (on a
+    log scale), so that the suggested rtol does not jump to the end of the scanned list between rounds."""
+    usable = [s for s in suggestions if s.patience is not None]
+    if not usable:
+        return None
+    same = [s for s in usable if np.isclose(s.rtol, rtol)]
+    if same:
+        return same[0]
+    return min(usable, key=lambda s: (abs(np.log(s.rtol) - np.log(rtol)), s.rtol))
+
+
 def analyze_training_logs(
     logs: Sequence,
     *,
@@ -818,8 +830,7 @@ def analyze_training_logs(
                 min_total_epochs=first_epoch + (n_reductions - 1) * (patience + cooldown),
             )
         )
-    usable = [s for s in suggestions if s.patience is not None]
-    suggested = next((s for s in usable if s.rtol == reference.rtol), usable[0] if usable else None)
+    suggested = pick_suggestion(suggestions, reference.rtol)
 
     return TrainingAnalysis(
         members=members,

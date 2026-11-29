@@ -605,14 +605,32 @@ def _gate(action: MemberAction, cfg: SupervisorConfig, resume: MemberAction | No
     return action
 
 
+def _reduced_since_restart(curve) -> bool:
+    """The member's current schedule has lowered its LR already: since its last new-optimizer restart (a
+    retune or a divergence restart starts a fresh scheduler), or since the start of its lineage."""
+    start = 0
+    for job in curve.jobs[1:]:
+        if job.new_optimizer:
+            start = job.start
+    segment = curve.scale[start:]
+    return len(segment) > 0 and bool((segment < segment[0] * (1 - 1e-9)).any())
+
+
 def _differs(member: MemberAnalysis, analysis: TrainingAnalysis, cfg: SupervisorConfig) -> str | None:
-    """The pooled suggestion is off the member's current settings by more than ``retune_threshold``."""
+    """The pooled suggestion's patience is off the member's current one by more than ``retune_threshold``,
+    while the member's current schedule is still at its first LR.
+
+    Once that schedule has reduced the LR, its settings evidently work, and the patience scan only sees the
+    initial-LR segment of the lineage (old data, from before any restart): retuning then would only reset
+    the optimizer of a member that is decaying normally (seen on the cluster: a second retune of a member
+    8 reductions in, for an rtol-only change of the suggestion). An rtol difference alone is not a reason:
+    the suggested rtol is a choice among the scanned ones, not a measurement."""
     s = analysis.suggested
-    if s is None or analysis.segments_too_short:
+    if s is None or analysis.segments_too_short or _reduced_since_restart(member.curve):
         return None
     curve = member.curve
     off = abs(curve.patience - s.patience) / s.patience
-    if off > cfg.retune_threshold or not math.isclose(curve.rtol, s.rtol):
+    if off > cfg.retune_threshold:
         return (f"pooled suggestion patience {s.patience}, cooldown {s.cooldown}, rtol {s.rtol} vs current "
                 f"patience {curve.patience}, cooldown {curve.cooldown}, rtol {curve.rtol}")
     return None

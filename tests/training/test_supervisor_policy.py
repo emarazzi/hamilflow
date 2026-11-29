@@ -797,3 +797,63 @@ def test_a_crash_without_exit_info_after_one_logged_epoch_has_a_checkpoint(tmp_p
                         continued_from=f"/x/{RUN}", continuation=NEW_OPTIMIZER)
     action = decide({1: [log, second]}, {1: None}, SupervisorConfig(), history).actions[1]
     assert action.continue_from == {"previous_output_dir": str(second.parent), "load_model_type": "latest"}
+
+
+# ---------------------------------- no retune of a member that is decaying ----------------------------------
+
+
+def _retuned_member(tmp_path, scale):
+    """Round 1 from scratch at patience 120 (a plateau after an onset, at the initial LR), then a retune:
+    round 2 loads best with a new optimizer at patience 40, its LR following ``scale``."""
+    first_val = decay_then_noise()
+    first = member_log(tmp_path, 1, first_val)
+    n = len(scale)
+    val = list(0.9 * first_val.min() * 0.98 ** np.arange(n))  # improves on round 1's best, stage after stage
+    second = member_log(tmp_path, 1, np.full(n, 1e-3), round_=2, val=val, scale=scale, patience=40,
+                        continued_from=f"/x/{RUN}", load_model_type="best", continuation=NEW_OPTIMIZER)
+    return [first, second]
+
+
+def test_no_pooled_retune_once_the_current_schedule_has_reduced_the_lr(tmp_path):
+    """The cluster's full run: after a retune a member reduced its LR 8 times, yet was retuned again because
+    the pooled suggestion (from the initial-LR segment, old data) differed. Once the current schedule has
+    reduced, its settings work: resume."""
+    logs = _retuned_member(tmp_path, list(np.repeat([1.0, 0.5, 0.25, 0.125], 30)))
+    decision = decide({1: logs}, {1: WALLTIME})
+    suggested = decision.analysis.suggested
+    assert suggested is not None and abs(40 - suggested.patience) / suggested.patience > 0.5  # would differ
+    action = decision.actions[1]
+    assert (action.action, action.cause) == ("resume", "walltime")
+    assert action.fold_overrides["process"]["train"]["scheduler"]["patience"] == 40  # keeps its own
+
+
+def test_pooled_retune_still_applies_while_the_current_schedule_is_at_its_first_lr(tmp_path):
+    logs = _retuned_member(tmp_path, [1.0] * 120)
+    action = decide({1: logs}, {1: WALLTIME}).actions[1]
+    assert (action.action, action.cause) == ("retune", "retune")
+
+
+def test_an_rtol_only_difference_is_no_retune():
+    """The cluster's round-2 numbers: current patience 15, cooldown 7, rtol 0.1; pooled suggestion patience 15,
+    cooldown 17, rtol 0.01. Same patience: no retune (it would only reset the optimizer)."""
+    from types import SimpleNamespace
+
+    from hamilflow.training.log_analysis import PatienceSuggestion
+    from hamilflow.training.supervisor.policy import _differs
+    curve = SimpleNamespace(patience=15, cooldown=7, rtol=0.1, jobs=[], scale=np.ones(50))
+    analysis = SimpleNamespace(suggested=PatienceSuggestion(0.01, patience=15, cooldown=17),
+                               segments_too_short=False)
+    assert _differs(SimpleNamespace(curve=curve), analysis, SupervisorConfig()) is None
+    far = SimpleNamespace(curve=SimpleNamespace(patience=40, cooldown=7, rtol=0.1, jobs=[], scale=np.ones(50)))
+    assert "pooled suggestion patience 15" in _differs(far, analysis, SupervisorConfig())
+
+
+def test_the_suggested_rtol_is_the_logs_one_or_the_closest_usable():
+    from hamilflow.training.log_analysis import PatienceSuggestion, pick_suggestion
+    s = {r: PatienceSuggestion(r, patience=15, cooldown=7) for r in (0.01, 0.02, 0.05)}
+    never = PatienceSuggestion(0.1, note="never reduces")
+    pool = [s[0.01], s[0.02], s[0.05], never]
+    assert pick_suggestion(pool, 0.05) is s[0.05]  # the logs' rtol
+    assert pick_suggestion(pool, 0.1) is s[0.05]  # the cluster case: 0.1 unusable -> 0.05, not 0.01
+    assert pick_suggestion(pool, 0.015) is s[0.02]
+    assert pick_suggestion([never], 0.1) is None
