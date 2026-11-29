@@ -37,8 +37,9 @@ Convergence: for every LR stage of each member, the best val loss reached and it
 best of the previous stages. A member is converged when its last ``conv_stages`` completed
 reduced-LR stages each improved the best val loss by less than ``conv_tol``, or when the LR scale
 is down to ``done_scale`` (updates negligible); it is flagged as overfitting when val/train grew by
-more than ``overfit`` x since the first stage in each of the last ``overfit_n_stages`` (2) stages. Killing the run at that point is safe with
-``data.model_save.best = true``, which keeps the best-val checkpoint.
+more than ``overfit`` x since the first stage in each of the last ``overfit_n_stages`` (2) stages.
+Killing the run at that point is safe with ``data.model_save.best = true``, which keeps the best-val
+checkpoint.
 """
 import itertools
 import re

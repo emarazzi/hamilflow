@@ -75,8 +75,8 @@ epoch (DeepH's number, which restarts at 1 after a new-optimizer restart, and in
 lineage epochs), the val, LR scale and LR, seconds per epoch, the time left before the watchdog's walltime stop, and the
 decision that put it in this round (or, while a proposal waits, what is proposed). Alerts, STOP and FINISH
 files follow, then the commands for what can be done next. `--jobs` adds the jobflow-remote states, one
-line per round, and the fix for a FAILED or REMOTE_ERROR job; `--json` the same as JSON. It only reads the
-ends of the current logs and the watchdog journals.
+line per round, and the fix for a FAILED or REMOTE_ERROR job; `--json` the same as JSON. It reads the ends
+of the current logs and the watchdog journals, and each member's chained logs once for its lineage epochs.
 
 **The end of a cycle.** `summary` prints one line per member: its verdict in words (converged, stopped:
 overfitting, max rounds reached, finished by the user, …), the rounds it trained, its epochs and best val,
@@ -128,8 +128,8 @@ A non-finite loss always stops the run, whatever the policy; restarting it follo
 
 A retune happens when a member's own live rule finds its patience too large or too small, or when the
 pooled suggestion's patience differs from the member's by more than `retune_threshold` (50 %) **while the
-member's current schedule is still at its first LR**. Once that schedule has reduced the LR it is left
-alone, and a different suggested `rtol` alone is no reason to retune.
+member's current schedule is still at its first LR**. Once that schedule has reduced the LR the pooled
+suggestion leaves it alone, and a different suggested `rtol` alone is no reason to retune.
 
 **Convergence and floors.** Scales are relative to the cycle's first initial LR. A member is converged when
 its last `conv_stages` (2) completed reduced-LR stages each improved the best val by less than `conv_tol`

@@ -19,7 +19,7 @@ absolute LR. A member already at that floor cannot continue: it is done or given
 ``min_scale`` is the user's ``process.train.scheduler.min_learning_rate_scale`` of the shared train
 overrides, relative to the first lr0: ``resolve_min_scale``.
 
-``history`` is plain JSON (step 5 keeps it in state.json)::
+``history`` is plain JSON (the supervise jobs keep it in state.json)::
 
     {"start": {"<fold>": {"continue_from": ..., "fold_overrides": ...}},   # optional: round 1's start
      "rounds": [{"round": 1, "members": {"<fold>": {"action": "resume", "cause": "walltime", ...}},
@@ -46,7 +46,7 @@ from ..write_train_infer_toml import SchedulerConfig
 
 ACTION_POLICIES = ("resume", "retune", "stop_converged", "stop_overfit", "divergence", "finished_not_converged")
 MODES = ("auto", "ask", "off")
-# agreed with the user (2026-11-23): only the routine actions run on their own
+# by default only the routine actions run on their own
 DEFAULT_ACTIONS = {
     "resume": "auto",
     "stop_converged": "auto",
@@ -200,7 +200,7 @@ class SupervisorConfig:
 
 @dataclass
 class ExitInfo:
-    """How one member's train job ended (produced by the watchdog, step 4). Plain types only, so it
+    """How one member's train job ended (produced by the watchdog). Plain types only, so it
     passes between jobflow jobs as JSON.
 
     ``reason``: ``finished`` (deeph-train exited by itself: min scale or ``max_epoch``),
@@ -530,7 +530,7 @@ def _lr_at(curve, i: int) -> float | None:
 
 
 def carry_over(curve, cfg: SupervisorConfig, drop: float = 1.0, at: str = "last") -> tuple[float, float] | None:
-    """Decision 4: ``(init_learning_rate, min_learning_rate_scale)`` of a new-optimizer restart, from the
+    """``(init_learning_rate, min_learning_rate_scale)`` of a new-optimizer restart, from the
     LR x ``drop`` at ``at``: ``"last"``, the end of the run (a retune: the decay done is kept), or
     ``"best"``, the last job's best-val epoch, the checkpoint a divergence restart loads (the scheduler
     kept reducing on the diverged epochs after it). None when the member is already at the floor (the
@@ -694,7 +694,8 @@ def round_decision(
         action = _decide(j, info, members.get(j), analysis, fold_logs, cfg, history)
         action.live_actions = _w3_suppression(action, fold_logs, cfg)
         if action.live_actions:
-            action.reason += "; its watchdog will not stop the round for W3 again (the pool cannot act on it)"
+            action.reason += ("; its watchdog will not stop the round again for a patience too large or too small "
+                              "(the pooled suggestion cannot act on it)")
         if last_round and action.trains:
             action = MemberAction(j, "give_up", "max_rounds", f"max_rounds ({cfg.max_rounds}) reached; would have "
                                   f"been {action.action}: {action.reason}", action.status, None,
@@ -703,7 +704,7 @@ def round_decision(
     return RoundDecision(round_, actions, cfg.shared_overrides(), analysis)
 
 
-def _crashed_run_has_checkpoint(info, member, logs, history, j, cfg) -> bool:
+def _crashed_run_has_checkpoint(info, member, logs, history, j) -> bool:
     """Whether the crashed run saved a ``latest`` checkpoint: from ``ExitInfo.last_checkpoint_epoch``,
     else (no ExitInfo) from its log. DeepH saves a ``latest`` at a run's first epoch and at the multiples
     of ``latest_interval`` of the (continued) epoch numbers, and logs an epoch only after its checkpoint
@@ -764,7 +765,7 @@ def _decide(j, info: ExitInfo | None, member: MemberAnalysis | None, analysis, l
             return MemberAction(j, "give_up", "crash", f"crashed ({what}) after {n} consecutive crash restarts",
                                 MemberStatus.CRASHED.value)
         restart = f"crash restart {n + 1}/{cfg.max_crash_restarts}"
-        if not _crashed_run_has_checkpoint(info, member, logs, history, j, cfg):
+        if not _crashed_run_has_checkpoint(info, member, logs, history, j):
             # nothing saved by the crashed run: start it again exactly as it was started
             previous = _last_training_record(history, j)
             return _gate(MemberAction(

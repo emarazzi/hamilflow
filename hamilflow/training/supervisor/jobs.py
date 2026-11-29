@@ -419,7 +419,7 @@ class TrainingSupervisorMaker:
         """Write round 1's TOMLs and state.json (at submission, light: a few small files, and it fails early
         on bad overrides), and return the round-1 Flow. Warm-start as ``write_ensemble_train_tomls``:
         ``previous_cycle_dir`` (+ ``previous_round`` for a cycle trained in rounds) or ``continue_from``.
-        The member chains start here: earlier cycles' logs are not chained (contract 10)."""
+        The member chains start here: earlier cycles' logs are not chained."""
         cycle_dir = Path(cycle_dir).resolve()
         missing = [name for name in ("train_worker", "supervise_worker") if getattr(self, name) is None]
         if missing:

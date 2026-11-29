@@ -43,7 +43,7 @@ _STATUS_POLICY = {
 _MAX_SETTLE_WAIT = 60.0  # [s] the longest the stop waits for a checkpoint being written (or 10 x the settle time)
 
 
-# ---------------------------------- helpers reused by step 5 and the CLI ----------------------------------
+# ---------------------------------- helpers reused by the jobs and the CLI ----------------------------------
 
 
 def find_new_run_dir(outputs_dir, existing: set[str] | frozenset[str] = frozenset()) -> Path | None:

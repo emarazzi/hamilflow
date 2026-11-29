@@ -1,8 +1,8 @@
 """``hamilflow-train-supervisor``: look at and steer a supervised training cycle.
 
-Runs on the login node, so it stays light: it reads state.json, the proposal, reports and the tail of the
-current logs, writes small files, and makes at most one jobflow-remote call (``status --jobs`` reads the
-job states, ``approve`` submits a flow). Exit codes: 0 ok, 1 error, 2 refused.
+Runs on the login node, so it stays light: it reads state.json, the proposal, reports and the members'
+logs (small text files), writes small files, and makes at most one jobflow-remote call (``status --jobs``
+reads the job states, ``approve`` submits a flow). Exit codes: 0 ok, 1 error, 2 refused.
 
     hamilflow-train-supervisor status  <cycle_dir> [--jobs] [--json]
     hamilflow-train-supervisor review  <cycle_dir> [--member J] [--full] [--json]

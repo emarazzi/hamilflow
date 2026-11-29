@@ -290,7 +290,7 @@ def test_resume_from_best_with_the_optimizer_kept_follows_the_lineage(tmp_path):
 
 
 def test_resume_from_best_with_a_new_optimizer_at_the_carried_lr(tmp_path):
-    """Decision 7: the LR carried over is the last one of job 1 (0.25), not the one at its best epoch (0.5)."""
+    """The LR carried over is the last one of job 1 (0.25), not the one at its best epoch (0.5)."""
     first = three_stage_job_1(tmp_path)
     second = write_log(tmp_path / "2.log", np.ones(10), val=np.full(10, 3.9), lr0="0.00025",
                        continued_from=f"/x/{RUN_1}")

@@ -8,7 +8,6 @@ current run); then the evidence, only for the members that need a decision; then
 Light, as everything the CLI runs on the login node: it parses the members' logs once (about a second for
 5 members x 5 jobs x 850 epochs) and reads state.json and the proposal.
 """
-import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -18,11 +17,10 @@ from ..ensemble import deep_merge
 from ..log_analysis import analyze_training_logs, has_epochs
 from . import jobs
 from .policy import SupervisorConfig, resolve_min_scale
-from .status import cause_label
+from .status import cause_label, fmt_value, run_round
 
 TRAINS = ("resume", "retune", "restart_lower_lr")
 _BARS = "▁▂▃▄▅▆▇█"
-_ROUND_RE = re.compile(r"outputs_r(\d+)")
 _SETTING_NAMES = {"init_learning_rate": "lr", "patience": "patience", "cooldown": "cooldown", "rtol": "rtol"}
 
 
@@ -40,22 +38,11 @@ def sparkline(values: Sequence[float], width: int = 24) -> str:
     return "".join(_BARS[round((x - low.min()) / span * (len(_BARS) - 1))] for x in low)
 
 
-def _round_of(run_dir) -> int | None:
-    match = _ROUND_RE.search(str(run_dir or ""))
-    return int(match.group(1)) if match else None
-
-
 def _exit_of(member: Mapping, run_dir) -> dict:
     for run in member.get("runs", []):
         if run.get("run_dir") == run_dir:
             return run.get("exit") or {}
     return {}
-
-
-def _fmt(value) -> str:
-    if isinstance(value, float):
-        return f"{value:.3g}"
-    return str(value)
 
 
 def _source(prop: Mapping, member_state: Mapping) -> str:
@@ -65,7 +52,7 @@ def _source(prop: Mapping, member_state: Mapping) -> str:
     if not cont:
         return "from scratch"
     kind = cont.get("load_model_type", "latest")
-    where = f"{kind} of r{_round_of(cont.get('previous_output_dir'))}" if _round_of(
+    where = f"{kind} of r{run_round(cont.get('previous_output_dir'))}" if run_round(
         cont.get("previous_output_dir")) else f"{kind} of {cont.get('previous_output_dir')}"
     epoch = continued.get("load_model_epoch")
     if epoch is None and kind == "latest":
@@ -90,7 +77,7 @@ def _changes(current: Mapping, proposed: Mapping) -> list[str]:
     out = []
     for key, name in _SETTING_NAMES.items():
         if key in proposed and key in current and not np.isclose(float(current[key]), float(proposed[key])):
-            out.append(f"{name} {_fmt(current[key])} → {_fmt(proposed[key])}")
+            out.append(f"{name} {fmt_value(current[key])} → {fmt_value(proposed[key])}")
     return out
 
 
@@ -166,8 +153,8 @@ def build_review(cycle_dir, state: Mapping, proposal: Mapping) -> dict:
             view["changes"] = _changes(_current_settings(curve), proposed)
             if prop["action"] != "resume":  # a new optimizer: show the LR it starts at and its floor
                 if not any(c.startswith("lr ") for c in view["changes"]):
-                    view["changes"].append(f"lr {_fmt(proposed.get('init_learning_rate'))} (carried over)")
-                view["changes"].append(f"min scale {_fmt(proposed.get('min_learning_rate_scale'))}")
+                    view["changes"].append(f"lr {fmt_value(proposed.get('init_learning_rate'))} (carried over)")
+                view["changes"].append(f"min scale {fmt_value(proposed.get('min_learning_rate_scale'))}")
         if prop is not None and prop.get("needs_approval"):
             view["evidence"] = _evidence(prop, member, analysis)
         members.append(view)

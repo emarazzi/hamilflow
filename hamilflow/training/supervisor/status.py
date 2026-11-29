@@ -4,7 +4,8 @@ A header (round N of M, the cycle's state), one row per member (what it is doing
 epoch's numbers, seconds per epoch, the time left before the watchdog's walltime stop, and the decision
 that put it in this round), flags (alerts, STOP/FINISH files, a pending proposal), then commands for what
 can be done next. Cheap, for the login node: it reads state.json, the ends of the current logs and the
-watchdogs' journals (``round_N/watchdog_J.log``), never a whole log.
+watchdogs' journals (``round_N/watchdog_J.log``); only the lineage epoch of a member with a logged epoch
+parses its chained logs in full (small text files).
 """
 import datetime
 import re
@@ -187,7 +188,7 @@ def build_status(cycle_dir, state: Mapping, now: float | None = None) -> dict:
             proposed = "not in proposal" if prop is None else (
                 f"{prop['action']}{' *' if prop.get('needs_approval') else ''}")
         members.append({
-            "fold": j, "doing": doing, "run_round": jobs_round_of(run), "decided": decided, "proposed": proposed,
+            "fold": j, "doing": doing, "run_round": run_round(run), "decided": decided, "proposed": proposed,
             "stop_in_s": stop_in, "alert": journal.get("alert") or _alert_file(here, fold),
             "stop_file": state["status"] == "running" and (here / f"STOP_{fold}").exists(), **numbers,
         })
@@ -202,7 +203,8 @@ def build_status(cycle_dir, state: Mapping, now: float | None = None) -> dict:
     }
 
 
-def jobs_round_of(run) -> int | None:
+def run_round(run) -> int | None:
+    """The round of a run dir, from its ``outputs_r{n}`` folder; None if it has none."""
     match = re.search(r"outputs_r(\d+)", str(run or ""))
     return int(match.group(1)) if match else None
 
@@ -295,7 +297,7 @@ def _settings_line(settings: list[dict]) -> str:
     round in full, then only what changed."""
     parts, before = [], {}  # [first round, last round, action, changes]
     for entry in settings:
-        changed = [f"{label} {_fmt(entry[key])}" for key, label in _SETTING_LABELS
+        changed = [f"{label} {fmt_value(entry[key])}" for key, label in _SETTING_LABELS
                    if key in entry and before.get(key) != entry[key]]
         if not changed and parts and not parts[-1][3] and parts[-1][2] == entry["action"]:
             parts[-1][1] = entry["round"]  # r2-r6 resume: a run of rounds that changed nothing
@@ -306,7 +308,7 @@ def _settings_line(settings: list[dict]) -> str:
                       for a, b, action, ch in parts)
 
 
-def _fmt(value) -> str:
+def fmt_value(value) -> str:
     return f"{value:.3g}" if isinstance(value, float) else str(value)
 
 
