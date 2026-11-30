@@ -8,7 +8,10 @@ import numpy as np
 from plotly import graph_objects as go
 from pymatgen.symmetry.kpath import KPathSetyawanCurtarolo
 
+from hamilflow._constants import DEEPX_HAMILTONIAN0_FILENAME
 from hamilflow.sparse_hamiltonian import SparseHamiltonianObj
+
+from ._h0 import warn_if_probably_delta_h
 
 logger = logging.getLogger(__name__)
 
@@ -84,9 +87,21 @@ def get_band_conf_from_struc(
     }
 
 
-def get_hamiltonian(workdir: str | Path = ".") -> SparseHamiltonianObj:
+def get_hamiltonian(workdir: str | Path = ".", add_h0: bool = False) -> SparseHamiltonianObj:
+    """
+    The Hamiltonian of a DeepH-format folder. ``add_h0=True``: its ``hamiltonian.h5`` holds
+    Delta H = H - H0 (a model trained on Delta H, or data converted with H0), and the folder's
+    ``hamiltonian0.h5`` is added to it, so the object is H.
+    """
     data_path = Path(workdir).resolve()
-    return SparseHamiltonianObj(data_path)
+    h0_path = None
+    if add_h0:
+        h0_path = data_path / DEEPX_HAMILTONIAN0_FILENAME
+        if not h0_path.exists():
+            raise FileNotFoundError(f"add_h0 is set but {h0_path} does not exist")
+    else:
+        warn_if_probably_delta_h(data_path, DEEPX_HAMILTONIAN0_FILENAME, "hamiltonian.h5")
+    return SparseHamiltonianObj(data_path, h0_file_path=h0_path)
 
 
 def get_hsk_symbol_list(bd_gen) -> list[str]:

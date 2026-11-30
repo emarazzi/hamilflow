@@ -577,22 +577,64 @@ def stream_project_to_real_space(
     k_chunk_size: int | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray]:
     """
+    Project one Hamiltonian (``obj``, a ``SparseHamiltonianObj``) and its
+    overlap: the single-Hamiltonian case of
+    :func:`stream_project_matrices_to_real_space`.
+
+    Returns ``(HR_re, SR)``: the real part of the IFT'd reduced Hamiltonian at
+    every target (``None`` with ``overlap_only``) and the complex IFT'd
+    reduced overlap.
+    """
+    HRs, SR = stream_project_matrices_to_real_space(
+        obj._s_obj,
+        [] if overlap_only else [obj],
+        ks,
+        remove_indices,
+        reduction_mode,
+        Rijk_list,
+        target_flat,
+        r_bounds,
+        n_workers=n_workers,
+        k_chunk_size=k_chunk_size,
+    )
+    return (None if overlap_only else HRs[0]), SR
+
+
+def stream_project_matrices_to_real_space(
+    s_obj,
+    h_objs,
+    ks: np.ndarray,
+    remove_indices: list[int],
+    reduction_mode: str,
+    Rijk_list: np.ndarray,
+    target_flat: np.ndarray,
+    r_bounds: np.ndarray,
+    n_workers: int | None = None,
+    k_chunk_size: int | None = None,
+) -> tuple[list[np.ndarray], np.ndarray]:
+    """
     Project the k-mesh and inverse-Fourier-transform back to real space,
     accumulating only a sparse set of real-space target entries.
 
-    Returns ``(HR_re, SR)``: for every target (see
+    ``s_obj`` is the overlap and ``h_objs`` any number (possibly none) of
+    Hamiltonian-like matrices of the same structure (e.g. Delta H and H0), all
+    sparse objects with ``_dense_k``. The reduction T(k) depends on S(k) only,
+    so it is built once per k-point and applied to every matrix; the
+    projection is linear in each of them, P(H1) + P(H2) = P(H1 + H2).
+
+    Returns ``(HRs_re, SR)``: for every target (see
     ``io.ReducedOutputLayout``; entries of R index ``r`` are
     ``target_flat[r_bounds[r]:r_bounds[r + 1]]``, flat ``a * nkp + b``
     indices into the reduced matrix, sorted within each R), the real part of
-    the IFT'd reduced Hamiltonian (``None`` with ``overlap_only``) and the
-    complex IFT'd reduced overlap. Only the real part of H is kept because
-    the output files only store real entries.
+    the IFT'd reduced matrix of each of ``h_objs`` (a list, same order) and
+    the complex IFT'd reduced overlap. Only the real part of the Hamiltonians
+    is kept because the output files only store real entries.
 
     Memory: the dense real-space (N_R, Nb_kept, Nb_kept) arrays of the
     straightforward approach are never formed -- the accumulators have one
-    scalar per target, i.e. the size of the output files. Per worker, the
-    peak is one dense (Nb, Nb) H(k) or S(k) (built from the sparse blocks
-    by ``obj._dense_k``, freed right after its reduction), the chunk of
+    scalar per target and matrix, i.e. the size of the output files. Per
+    worker, the peak is one dense (Nb, Nb) H(k) or S(k) (built from the
+    sparse blocks by ``_dense_k``, freed right after its reduction), the chunk of
     reduced matrices (``k_chunk_size`` k-points, by default
     ~``_K_CHUNK_BYTES`` but at least one), the Schur coefficients, and
     row/IFT blocks of bounded size; see ``_estimate_worker_bytes``. For
@@ -619,7 +661,11 @@ def stream_project_to_real_space(
     if reduction_mode not in ("schur", "truncate"):
         raise ValueError(f"Unsupported reduction_mode '{reduction_mode}'. Expected 'schur' or 'truncate'.")
 
-    nb = int(obj._mat_dim)
+    h_objs = list(h_objs)
+    nb = int(s_obj._mat_dim)
+    for h_obj in h_objs:
+        if int(h_obj._mat_dim) != nb:
+            raise ValueError(f"Matrix dimension mismatch: overlap {nb}, Hamiltonian {int(h_obj._mat_dim)}")
     rm = np.array(sorted({int(i) for i in remove_indices}), dtype=np.int64)
     if len(rm) and (rm[0] < 0 or rm[-1] >= nb):
         raise ValueError(f"remove_indices out of range for Nb={nb}: {rm.tolist()}")
@@ -628,7 +674,8 @@ def stream_project_to_real_space(
         raise ValueError("Cannot remove all orbitals")
     nkp = len(keep)
     nkp2 = nkp * nkp
-    n_mats = 1 if overlap_only else 2
+    n_h = len(h_objs)
+    n_mats = 1 + n_h
     schur = reduction_mode == "schur" and len(rm) > 0
 
     ks = np.asarray(ks, dtype=np.float64)
@@ -652,16 +699,16 @@ def stream_project_to_real_space(
     active_r = [r for r in range(len(Rs)) if r_bounds[r + 1] > r_bounds[r]]
     r_locks = {r: threading.Lock() for r in active_r}
 
-    HR_acc = None if overlap_only else np.zeros(n_targets, dtype=np.float64)
+    HR_accs = [np.zeros(n_targets, dtype=np.float64) for _ in range(n_h)]
     SR_acc = np.zeros(n_targets, dtype=np.complex128)
 
     # Cap the number of concurrent workers by memory (accumulators above are
     # already allocated, so available_memory_bytes() accounts for them).
-    s_obj = obj._s_obj
-    nnz = max(
-        len(s_obj._entries_expanded),
-        0 if overlap_only else len(obj._entries_expanded),
-    )
+    # The matrices' own resident arrays (entries, destination arrays: one more entries array per
+    # extra matrix such as H0) are already in this process's RSS, which available_memory_bytes()
+    # subtracts. Per worker, each matrix adds a reduced chunk buffer (n_mats) and, one at a time,
+    # its phase-weighted entries (the largest nnz).
+    nnz = max([len(s_obj._entries_expanded), *(len(h_obj._entries_expanded) for h_obj in h_objs)])
     worker_bytes = _estimate_worker_bytes(nb, nkp, len(rm) if schur else 0, k_chunk_size, n_mats, nnz)
     avail = available_memory_bytes()
     mem_note = "memory limit unknown"
@@ -680,7 +727,7 @@ def stream_project_to_real_space(
     threads_per_worker = max(1, available_cpu_count() // n_workers)
     logger.log(
         log_level,
-        f"[projection] Nb={nb} kept={nkp} removed={len(rm)} Nk={total_nk} "
+        f"[projection] Nb={nb} kept={nkp} removed={len(rm)} Nk={total_nk} matrices={n_mats} "
         f"chunk={k_chunk_size} workers={n_workers} ({worker_mode}) blas_threads={threads_per_worker} ({mem_note})",
     )
 
@@ -701,26 +748,26 @@ def stream_project_to_real_space(
     def process(ks_chunk: np.ndarray) -> None:
         nkc = len(ks_chunk)
         Sk_red = np.empty((nkc, nkp, nkp), dtype=np.complex128)
-        Hk_red = None if overlap_only else np.empty((nkc, nkp, nkp), dtype=np.complex128)
+        Hk_reds = [np.empty((nkc, nkp, nkp), dtype=np.complex128) for _ in range(n_h)]
         for i, k in enumerate(ks_chunk):
             Sk = s_obj._dense_k(k)
             C = _schur_coefficients(Sk, keep, rm) if schur else None
             _project_into(Sk, C, keep, rm, Sk_red[i])
             del Sk
-            if Hk_red is not None:
-                Hk = obj._dense_k(k)
+            for h_obj, Hk_red in zip(h_objs, Hk_reds, strict=True):
+                Hk = h_obj._dense_k(k)
                 _project_into(Hk, C, keep, rm, Hk_red[i])
                 del Hk
             del C
 
         S_flat = Sk_red.reshape(nkc, -1)
-        H_flat = None if Hk_red is None else Hk_red.reshape(nkc, -1)
+        H_flats = [Hk_red.reshape(nkc, -1) for Hk_red in Hk_reds]
         phase = np.exp(-2j * np.pi * (Rs @ ks_chunk.T)) / total_nk
 
-        def fold(r: int, s: int, e: int, s_part: np.ndarray, h_part: np.ndarray | None) -> None:
+        def fold(r: int, s: int, e: int, s_part: np.ndarray, h_parts: list[np.ndarray]) -> None:
             with r_locks[r]:
                 SR_acc[s:e] += s_part
-                if h_part is not None:
+                for HR_acc, h_part in zip(HR_accs, h_parts, strict=True):
                     HR_acc[s:e] += h_part
 
         # Sparse R blocks: gather the targets' k-columns and contract them.
@@ -728,7 +775,7 @@ def stream_project_to_real_space(
             s, e = r_bounds[r], r_bounds[r + 1]
             idx = target_flat[s:e]
             ph = phase[r]
-            fold(r, s, e, ph @ S_flat[:, idx], None if H_flat is None else (ph @ H_flat[:, idx]).real)
+            fold(r, s, e, ph @ S_flat[:, idx], [(ph @ H_flat[:, idx]).real for H_flat in H_flats])
 
         # Dense R blocks: one gemm per (group of R, column slice), then pick
         # the targets falling in that slice (targets are sorted within an R).
@@ -738,7 +785,7 @@ def stream_project_to_real_space(
             for c0 in range(0, nkp2, col_block):
                 c1 = min(c0 + col_block, nkp2)
                 S_R = ph @ S_flat[:, c0:c1]
-                H_R = None if H_flat is None else ph @ H_flat[:, c0:c1]
+                H_Rs = [ph @ H_flat[:, c0:c1] for H_flat in H_flats]
                 for j, r in enumerate(rs):
                     rb0, rb1 = r_bounds[r], r_bounds[r + 1]
                     idx_r = target_flat[rb0:rb1]
@@ -747,8 +794,8 @@ def stream_project_to_real_space(
                     if s == e:
                         continue
                     idx = target_flat[s:e] - c0
-                    fold(r, s, e, S_R[j, idx], None if H_R is None else H_R[j, idx].real)
-                del S_R, H_R
+                    fold(r, s, e, S_R[j, idx], [H_R[j, idx].real for H_R in H_Rs])
+                del S_R, H_Rs
 
     # threadpoolctl mutates process-global BLAS thread state, not per-thread
     # state, so it must be set once around the whole pool (single caller,
@@ -765,4 +812,4 @@ def stream_project_to_real_space(
                 for _ in ex.map(process, k_chunks):
                     pass
 
-    return HR_acc, SR_acc
+    return HR_accs, SR_acc

@@ -38,6 +38,8 @@ from pathlib import Path
 import numpy as np
 from deepx_dock.CONSTANT import DEEPX_INFO_FILENAME, DEEPX_OVERLAP_FILENAME, DEEPX_POSCAR_FILENAME
 
+from .._constants import DEEPX_HAMILTONIAN0_FILENAME
+from ._h0 import warn_if_probably_delta_h
 from .kpath import DEFAULT_DENSITY, resolve_kpath, structure_cell
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,10 @@ class BandOptions:
     n_jobs: int = -1
     gpu_threads: int = 2
     hamiltonian_filename: str = "hamiltonian.h5"
+    # add_h0: the Hamiltonian file holds Delta H = H - H0 (models trained on Delta H): add the
+    # folder's H0 (h0_filename) to it, so the bands are those of H
+    add_h0: bool = False
+    h0_filename: str = DEEPX_HAMILTONIAN0_FILENAME
     output_filename: str = "band_data.h5"
     plot: bool = False
     plot_emin: float = -5.0
@@ -114,7 +120,14 @@ def compute_band_structure(case_dir: str | Path, options: BandOptions | None = N
     case_dir = Path(case_dir)
     t0 = time.perf_counter()
     h_path = case_dir / options.hamiltonian_filename
-    obj_H = SparseHamiltonianObj(case_dir, H_file_path=h_path)
+    h0_path = None
+    if options.add_h0:
+        h0_path = case_dir / options.h0_filename
+        if not h0_path.exists():
+            raise FileNotFoundError(f"add_h0 is set but {h0_path} does not exist")
+    else:
+        warn_if_probably_delta_h(case_dir, options.h0_filename, options.hamiltonian_filename)
+    obj_H = SparseHamiltonianObj(case_dir, H_file_path=h_path, h0_file_path=h0_path)
     cell = structure_cell(obj_H.lattice, obj_H.frac_coords, obj_H.elements)
     k_list_spell = resolve_kpath(cell, options.kpath, density=options.density, in_plane=options.in_plane,
                                  symprec=options.symprec)
@@ -162,10 +175,11 @@ def _plot(band_file: Path, emin: float, emax: float) -> None:
 
 
 def find_structure_dirs(parent_dir: str | Path, pattern: str = "*",
-                        hamiltonian_filename: str = "hamiltonian.h5") -> list[Path]:
-    """The subfolders of ``parent_dir`` matching ``pattern`` that hold DeepH inputs, sorted by name
-    (natural order: structure_2 before structure_10). Subfolders missing a file are skipped with a
-    warning."""
+                        hamiltonian_filename: str = "hamiltonian.h5",
+                        extra_files: tuple[str, ...] = ()) -> list[Path]:
+    """The subfolders of ``parent_dir`` matching ``pattern`` that hold DeepH inputs (and
+    ``extra_files``, e.g. the H0 file with ``add_h0``), sorted by name (natural order: structure_2
+    before structure_10). Subfolders missing a file are skipped with a warning."""
     parent_dir = Path(parent_dir)
     if not parent_dir.is_dir():
         raise FileNotFoundError(f"Not a directory: {parent_dir}")
@@ -177,7 +191,7 @@ def find_structure_dirs(parent_dir: str | Path, pattern: str = "*",
 
     dirs = []
     for d in sorted((p for p in parent_dir.glob(pattern) if p.is_dir()), key=natural_key):
-        missing = [f for f in (*REQUIRED_FILES, hamiltonian_filename) if not (d / f).is_file()]
+        missing = [f for f in (*REQUIRED_FILES, hamiltonian_filename, *extra_files) if not (d / f).is_file()]
         if missing:
             logger.warning(f"Skipping {d}: missing {', '.join(missing)}")
         else:
@@ -219,7 +233,8 @@ def run_folder(
     from hamilflow.sparse_hamiltonian.dense_backend import gpu_use_reported, workers_gpu_memory
 
     options = BandOptions() if options is None else options
-    dirs = find_structure_dirs(parent_dir, pattern, options.hamiltonian_filename)
+    dirs = find_structure_dirs(parent_dir, pattern, options.hamiltonian_filename,
+                               extra_files=(options.h0_filename,) if options.add_h0 else ())
     if skip_existing:
         done = [d for d in dirs if (d / options.output_filename).is_file()]
         if done:
@@ -276,6 +291,10 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         "matrices on the device)")
     p.add_argument("--workers", type=int, default=1, help="Structures computed at once (processes)")
     p.add_argument("--hamiltonian-filename", default="hamiltonian.h5", help="Hamiltonian file in each subfolder")
+    p.add_argument("--add-h0", action="store_true",
+                   help="The Hamiltonian file holds Delta H = H - H0 (models trained on Delta H): add each "
+                        "subfolder's H0 file to it")
+    p.add_argument("--h0-filename", default=DEEPX_HAMILTONIAN0_FILENAME, help="H0 file in each subfolder (--add-h0)")
     p.add_argument("--output-filename", default="band_data.h5", help="Output HDF5 file in each subfolder")
     p.add_argument("--skip-existing", action="store_true", help="Skip subfolders that already have the output")
     p.add_argument("--plot", action="store_true", help="Also write band.png in each subfolder")
@@ -297,7 +316,8 @@ def main(argv=None) -> None:
         kpath=args.kpath, density=args.density, in_plane=args.in_plane, symprec=args.symprec, solver=args.solver,
         num_band=args.num_band, emin=args.emin, maxiter=args.maxiter, n_jobs=args.n_jobs,
         gpu_threads=args.gpu_threads,
-        hamiltonian_filename=args.hamiltonian_filename, output_filename=args.output_filename, plot=args.plot,
+        hamiltonian_filename=args.hamiltonian_filename, add_h0=args.add_h0, h0_filename=args.h0_filename,
+        output_filename=args.output_filename, plot=args.plot,
         plot_emin=args.plot_emin, plot_emax=args.plot_emax,
     )
     results = run_folder(args.parent_dir, options, pattern=args.pattern, workers=args.workers,

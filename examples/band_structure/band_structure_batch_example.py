@@ -47,6 +47,7 @@ class BatchOptions:
     k_path_filename: str
     output_filename: str
     workers: int
+    add_h0: bool = False
 
 
 def build_band_structure(paths: BandStructurePaths, options: BatchOptions):
@@ -72,7 +73,7 @@ def build_band_structure(paths: BandStructurePaths, options: BatchOptions):
             ) from auto_kpath_exc
         band_conf = get_band_conf_from_file(k_path_dir, k_path_filename=options.k_path_filename)
 
-    hamiltonian = get_hamiltonian(paths.workdir)
+    hamiltonian = get_hamiltonian(paths.workdir, add_h0=options.add_h0)
 
     band_data = SparseBandDataGenerator(hamiltonian, band_conf)
     band_data.calc_band_data()
@@ -126,6 +127,11 @@ def parse_args() -> BatchOptions:
         default=1,
         help="Number of worker processes to use. Keep this at 1 for pure serial execution.",
     )
+    parser.add_argument(
+        "--add-h0",
+        action="store_true",
+        help="hamiltonian.h5 holds Delta H = H - H0 (a model trained on Delta H): add hamiltonian0.h5 to it.",
+    )
     args = parser.parse_args()
     return BatchOptions(
         parent_dir=args.parent_dir,
@@ -135,6 +141,7 @@ def parse_args() -> BatchOptions:
         k_path_filename=args.k_path_filename,
         output_filename=args.output_filename,
         workers=args.workers,
+        add_h0=args.add_h0,
     )
 
 

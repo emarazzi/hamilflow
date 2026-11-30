@@ -17,7 +17,13 @@ Expected layout (edit the "User settings" section to match yours):
 
 ``link_ensemble_files`` first prepares each model's output folder: it copies
 ``hamiltonian_pred.h5`` to ``hamiltonian.h5`` and links ``POSCAR``,
-``info.json`` and ``overlap.h5`` from the inference inputs.
+``info.json`` and ``overlap.h5`` (and ``hamiltonian0.h5``, if there) from the
+inference inputs.
+
+ADD_H0: set it for models trained on Delta H = H - H0 (data converted with H0,
+see the README): their predictions are Delta H, and the H0 of each structure
+(``hamiltonian0.h5`` in the inference inputs, written by the overlap-only flow
+with ``keep_h0=True``) is added before diagonalizing.
 
 METHOD picks how the members' band energies are obtained:
 
@@ -114,6 +120,8 @@ DOWNFOLD = True
 # Use a new file when changing METHOD or the window: rerunning on an existing
 # file keeps the structures already in it.
 OUTPUT_JSON = "band_uncertainty.json"
+# True for models trained on Delta H = H - H0 (see above); same value in ensemble_error_vs_dft.py.
+ADD_H0 = False
 # -----------------------------------------------------------------------------
 
 # Show hamilflow's progress messages on stdout (the SLURM .out file) and save
@@ -149,6 +157,7 @@ calc = BandUncertaintyCalculator(
     n_bands_above=N_BANDS_ABOVE,
     window_e=WINDOW_E,
     downfold=DOWNFOLD,
+    add_h0=ADD_H0,
 )
 calc.compute_parallel(
     model_dirs,

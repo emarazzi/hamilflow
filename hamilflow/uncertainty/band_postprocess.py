@@ -353,7 +353,8 @@ class UncertaintyCalibrator:
     quantile: float = 0.9
 
     _STATS = ("weighted_max_eV", "weighted_mean_eV", "weighted_quantile_eV", "max_eV", "mean_eV")
-    _SETTINGS = ("align_mode", "ill_method", "ill_threshold")
+    # add_h0 is only stored when set (absent = False on both sides)
+    _SETTINGS = ("align_mode", "ill_method", "ill_threshold", "add_h0")
 
     def __post_init__(self):
         if self.stat not in self._STATS:

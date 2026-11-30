@@ -23,6 +23,7 @@ class ExamplePaths:
     structure_path: Path
     workdir: Path
     output_path: Path
+    add_h0: bool = False
 
 
 def parse_args() -> ExamplePaths:
@@ -46,11 +47,17 @@ def parse_args() -> ExamplePaths:
         default=None,
         help="Output image path written by plot_band. Default: <workdir>/band_structure.png.",
     )
+    parser.add_argument(
+        "--add-h0",
+        action="store_true",
+        help="hamiltonian.h5 holds Delta H = H - H0 (a model trained on Delta H): add hamiltonian0.h5 to it.",
+    )
     args = parser.parse_args()
     return ExamplePaths(
         structure_path=args.structure or args.workdir / "POSCAR",
         workdir=args.workdir,
         output_path=args.output or args.workdir / "band_structure.png",
+        add_h0=args.add_h0,
     )
 
 
@@ -62,7 +69,7 @@ def build_band_structure(paths: ExamplePaths):
 
     structure = Structure.from_file(paths.structure_path)
     band_conf = get_band_conf_from_struc(structure)
-    hamiltonian = get_hamiltonian(paths.workdir)
+    hamiltonian = get_hamiltonian(paths.workdir, add_h0=paths.add_h0)
 
     band_data = SparseBandDataGenerator(hamiltonian, band_conf)
     band_data.calc_band_data()

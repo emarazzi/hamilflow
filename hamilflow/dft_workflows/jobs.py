@@ -6,10 +6,11 @@ from collections.abc import Sequence
 from fnmatch import fnmatch
 from pathlib import Path
 from shutil import move, rmtree
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from atomate2.aims.jobs.core import StaticMaker
+from deepx_dock.CONSTANT import DEEPX_HAMILTONIAN_FILENAME
 from deepx_dock.convert.fhi_aims.aims_to_deeph import PeriodicAimsDataTranslator
 from jobflow.core.job import Job, job
 from jobflow.core.maker import Maker
@@ -18,6 +19,7 @@ from pymatgen.io.aims.sets.core import StaticSetGenerator
 
 from hamilflow.dft_workflows.aims_makers import OvlOnlyAimsMaker
 
+from .._constants import DEEPX_HAMILTONIAN0_FILENAME
 from .._logging import job_logging
 from ..projection import (
     ProjectionConfig,
@@ -30,15 +32,46 @@ from .kpoints import get_ksampling
 
 logger = logging.getLogger(__name__)
 
+# How the conversion treats H0 files (see convert_aims_to_deeph_structure)
+type H0Mode = Literal["auto", "off"]
+
 
 def _gunzip_in_place(root: Path) -> None:
-    """atomate2 gzips run outputs (control.in.gz, ...); deepx_dock expects plain files."""
-    for name in ("control.in", "geometry.in", "aims.out"):
+    """
+    atomate2 gzips run outputs (control.in.gz, ...); deepx_dock expects plain files.
+
+    The raw ``rs_*`` matrices are restored too: ``_compress_raw`` gzips them after a
+    conversion, so converting the same run again needs them back.
+    """
+    names = ["control.in", "geometry.in", "aims.out", "basis-indices.out"]
+    names += [gz.name[: -len(".gz")] for gz in sorted(root.glob("rs_*.gz"))]
+    for name in names:
         gz = root / f"{name}.gz"
         out = root / name
         if gz.exists() and not out.exists():
             with gzip.open(gz, "rb") as fi, open(out, "wb") as fo:
                 shutil.copyfileobj(fi, fo)
+
+
+# Raw FHI-aims Hamiltonian files: plain, plain spin-collinear (up first), HDF5, HDF5 spin-collinear.
+_AIMS_H_FILES = ("rs_hamiltonian.out", "rs_hamiltonian_up.out", "rs_hamiltonian.h5", "rs_hamiltonian_up.h5")
+# The same for H0, the Hamiltonian of the superposition of free-atom densities, written before the
+# SCF by the patched FHI-aims keyword ``output_rs_matrices_h0`` (see the README).
+_AIMS_H0_PLAIN_FILES = ("rs_hamiltonian0.out", "rs_hamiltonian0_up.out")
+_AIMS_H0_HDF5_FILES = ("rs_hamiltonian0.h5", "rs_hamiltonian0_up.h5", "rs_hamiltonian0_down.h5")
+
+# deepx-dock 0.9.12 reads the HDF5 H0 with its plain-text reader (``_read_ham0_hdf5`` calls
+# ``_read_mx_val``), so export_H0 fails on HDF5 runs with a UnicodeDecodeError.
+H0_HDF5_UNSUPPORTED = (
+    "H0 in HDF5 (output_rs_matrices hdf5 with output_rs_matrices_h0) cannot be converted: deepx-dock 0.9.12 "
+    "reads the HDF5 H0 file with its plain-text reader (_read_ham0_hdf5 calls _read_mx_val). Use "
+    "'output_rs_matrices plain' for runs with H0, or convert with h0='off', which ignores (throws away) H0 "
+    "and converts H as it is."
+)
+
+
+def _has_any(run_dir: Path, names: Sequence[str]) -> bool:
+    return any((run_dir / name).is_file() for name in names)
 
 
 def _compress_raw(d: Path) -> None:
@@ -194,22 +227,53 @@ def convert_aims_to_deeph_structure(
     output_dir: str | Path,
     export_rho: bool = False,
     export_r: bool = False,
-    minus_H0: bool = False,
+    h0: H0Mode = "auto",
     dummy_hamiltonian: bool = False,
+    keep_h0: bool = False,
     collection_output: dict[str, str] | None = None,
+    minus_H0: bool = False,
 ) -> dict[str, Any]:
     """
     Convert one collected AIMS run directory into DeepH format.
 
+    H0 (``h0="auto"``, the default): when the run directory holds both the
+    converged Hamiltonian (``rs_hamiltonian*``) and H0 (``rs_hamiltonian0*``,
+    written by the patched FHI-aims keyword ``output_rs_matrices_h0``), the
+    output gets ``hamiltonian.h5 = H - H0`` (Delta H, what the models learn)
+    and ``hamiltonian0.h5 = H0`` (deepx_dock's ``export_H0`` and ``minus_H0``).
+    In converted and projected data, ``hamiltonian0.h5`` next to
+    ``hamiltonian.h5`` therefore means the latter is Delta H (not in ensemble
+    member folders, where ``hamiltonian0.h5`` is linked next to the
+    predictions of any model). ``h0="off"`` converts H as is and ignores H0
+    files. A run with H0 but no H (killed during the SCF) is an error, and so
+    is H0 in HDF5 (``H0_HDF5_UNSUPPORTED``: a deepx-dock 0.9.12 bug).
+
+    ``minus_H0`` is deprecated (kept so that conversion jobs stored by earlier
+    versions, which pass ``minus_H0=False``, still run): ``True`` is an error.
+
     With ``dummy_hamiltonian=True`` (overlap-only runs) the ``entries`` of the
     converted ``hamiltonian.h5`` are replaced by zeros that take no disk space,
-    keeping its shape, dtype and block layout.
+    keeping its shape, dtype and block layout. With ``keep_h0=True`` as well,
+    the converted Hamiltonian is first moved to ``hamiltonian0.h5``: in an
+    ``output_rs_matrices_stop`` run of the patched FHI-aims, ``rs_hamiltonian``
+    is H0 (written before the SCF), so the structure gets its H0 and a zero
+    Delta H placeholder. ``keep_h0`` is only valid with ``dummy_hamiltonian``.
 
     ``collection_output`` is the output of this structure's ``collect_aims_output``
     job. It makes this job wait for that collection only (not for other
     structures) and overrides ``input_root``.
     """
     with job_logging():
+        if minus_H0:
+            raise ValueError(
+                "minus_H0 is no longer supported: on its own it subtracted H0 and threw it away. Use h0='auto' "
+                "(the default), which writes hamiltonian.h5 = H - H0 and hamiltonian0.h5 = H0 whenever the run "
+                "has H0 (ConvertAimsToDeephConfig(h0=...) in the flows)."
+            )
+        if h0 not in ("auto", "off"):
+            raise ValueError(f"h0 must be 'auto' or 'off', got {h0!r}")
+        if keep_h0 and not dummy_hamiltonian:
+            raise ValueError("keep_h0 requires dummy_hamiltonian (overlap-only runs, whose H is H0).")
         if collection_output is not None:
             collected_root = collection_output.get("collected_runs_root")
             if not isinstance(collected_root, str):
@@ -219,7 +283,20 @@ def convert_aims_to_deeph_structure(
         input_root = Path(input_root)
         if not input_root.is_dir():
             raise ValueError(f"Input directory does not exist: {input_root}")
-        _gunzip_in_place(input_root / structure_name)
+        run_dir = input_root / structure_name
+        _gunzip_in_place(run_dir)
+
+        export_h0 = False
+        if h0 == "auto" and _has_any(run_dir, _AIMS_H0_PLAIN_FILES + _AIMS_H0_HDF5_FILES):
+            if _has_any(run_dir, _AIMS_H0_HDF5_FILES):
+                raise ValueError(f"[{structure_name}] {run_dir}: {H0_HDF5_UNSUPPORTED}")
+            if not _has_any(run_dir, _AIMS_H_FILES):
+                raise ValueError(
+                    f"[{structure_name}] {run_dir} has H0 (rs_hamiltonian0*) but no converged Hamiltonian "
+                    "(rs_hamiltonian*): the run probably stopped during the SCF. Rerun it, or convert it "
+                    "with h0='off' after removing the H0 files if only S is needed."
+                )
+            export_h0 = True
 
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -230,12 +307,28 @@ def convert_aims_to_deeph_structure(
             deeph_path=output_dir,
             export_rho=export_rho,
             export_r=export_r,
-            minus_H0=minus_H0,
+            export_H0=export_h0,
+            minus_H0=export_h0,
         )
 
-        hamiltonian_file = output_dir / structure_name / "hamiltonian.h5"
+        hamiltonian_file = output_dir / structure_name / DEEPX_HAMILTONIAN_FILENAME
+        hamiltonian0_file = output_dir / structure_name / DEEPX_HAMILTONIAN0_FILENAME
+        if export_h0:
+            logger.info(f"[{structure_name}] H0 found: wrote Delta H = H - H0 to {hamiltonian_file.name} "
+                        f"and H0 to {hamiltonian0_file.name}")
+        elif hamiltonian0_file.exists():
+            # left by an earlier conversion of this structure: it would be taken for this H's H0
+            logger.warning(f"[{structure_name}] removing the stale {hamiltonian0_file}")
+            hamiltonian0_file.unlink()
+
         if dummy_hamiltonian and hamiltonian_file.exists():
-            zero_h5_entries(hamiltonian_file)
+            if keep_h0 and not export_h0:
+                hamiltonian_file.replace(hamiltonian0_file)
+                zero_h5_entries(hamiltonian0_file, out_path=hamiltonian_file)
+                logger.info(f"[{structure_name}] kept the overlap-only run's H as H0 in {hamiltonian0_file.name}")
+            else:
+                zero_h5_entries(hamiltonian_file)
+        has_h0 = hamiltonian0_file.exists()
 
         if (output_dir / structure_name / "overlap.h5").exists() and hamiltonian_file.exists():
             _compress_raw(input_root / structure_name)
@@ -250,6 +343,7 @@ def convert_aims_to_deeph_structure(
             "deeph_inputs_root": str(output_dir.resolve()),
             "deeph_dir": str((output_dir / structure_name).resolve()),
             "ierr": ierr,
+            "has_h0": has_h0,
         }
 
 
@@ -306,6 +400,7 @@ def run_projection_for_structure(
     write_dummy_hamiltonian: bool = False,
     n_workers: int | None = None,
     deeph_conversion_output: dict[str, Any] | None = None,
+    project_h0: bool = True,
     upstream_projection_output: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
@@ -363,6 +458,7 @@ def run_projection_for_structure(
                 overlap_only=overlap_only,
                 write_dummy_hamiltonian=write_dummy_hamiltonian,
                 n_workers=n_workers,
+                project_h0=project_h0,
             ),
             removal_plan=removal_plan,
         )

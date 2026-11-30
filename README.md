@@ -51,6 +51,18 @@ jobflow/atomate2 flows that produce DeepH-ready data from FHI-aims, one job per 
 
 Tools that estimate how uncertain an ensemble of DeepH predictions is, both on the Hamiltonian matrices and on the band structures, measured against DFT references. This module is still changing quickly, so expect its API to move. See [examples/uncertainty/](examples/uncertainty).
 
+### Learning ΔH = H − H0
+
+A patched FHI-aims (keyword `output_rs_matrices_h0`, before the species blocks of `control.in`) also writes H0, the Hamiltonian of the superposition of free-atom densities, computed before the SCF (`rs_hamiltonian0.*`). Models can then learn the smaller ΔH = H − H0 instead of H:
+
+- **Conversion**: a run folder with both H and H0 is converted to `hamiltonian.h5` = ΔH and `hamiltonian0.h5` = H0 (`ConvertAimsToDeephConfig(h0="auto")`, the default; `h0="off"` ignores H0). Add `"output_rs_matrices_h0": ""` to the flow's `aims_kwargs` to get it, with `output_rs_matrices plain`: H0 in HDF5 is not supported, because deepx-dock 0.9.12 reads the HDF5 H0 file with its plain-text reader (the flows and the conversion stop with an error; `h0="off"` converts such runs by throwing H0 away). Convention for converted and projected data: `hamiltonian0.h5` next to `hamiltonian.h5` means the latter is ΔH. It does not hold in ensemble member folders, where `hamiltonian0.h5` is linked next to the predictions of any model.
+- **Projection**: `hamiltonian0.h5` is projected with the same T(k) as ΔH, also in overlap-only mode. T(k) depends on S only, so projected ΔH + projected H0 = projected H, exactly.
+- **Inference inputs**: `GenerateOvlOnlyAimsToProjectedDeephData` runs stop before the SCF, so their Hamiltonian is H0; with `keep_h0=True` (default) it is kept as `hamiltonian0.h5`, next to the zero `hamiltonian.h5` placeholder.
+- **Training**: unchanged, the models learn `hamiltonian.h5` (ΔH).
+- **Bands and uncertainty**: `BandUncertaintyCalculator(add_h0=True)`, `BandOptions(add_h0=True)` / `hamilflow-bands --add-h0` and `get_hamiltonian(..., add_h0=True)` add the folder's `hamiltonian0.h5` to the (predicted) ΔH before diagonalizing. Never implicit: a missing H0 is an error, and without `add_h0` a DFT reference or band-structure folder holding `hamiltonian0.h5` gets a warning (its Hamiltonian is probably ΔH). With `add_h0`, the aligned Hamiltonians written to `aligned_hamiltonian_dir` are ΔH − cS, with the structure's `hamiltonian0.h5` linked next to them. `link_ensemble_files` links `hamiltonian0.h5` from the inference inputs into the member folders. The matrix uncertainty, the rigid-shift alignment and the averaging need no H0: it cancels in the difference of two Hamiltonians of the same structure.
+
+H0 needs an FHI-aims run (the `_stop` run is cheap, no SCF), so the two-centre overlap path, which skips FHI-aims, gives no H0: matrix-spread screening works on ΔH alone, band uncertainty needs the run.
+
 ### Supervised ensemble training — `hamilflow.training.supervisor`
 
 Trains a k-fold DeepH ensemble through jobflow-remote with one submission, in rounds: each round runs

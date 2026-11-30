@@ -10,6 +10,12 @@ For every structure in ``structures.extxyz`` the flow chains, independently:
 
 The final DeepH training inputs are written in ``deeph_projected_truncated/``.
 
+With ``LEARN_DELTA_H = True`` (needs the patched FHI-aims with ``output_rs_matrices_h0``,
+see the README) each run also writes H0, the Hamiltonian of the superposition of
+free-atom densities, and every stage holds ``hamiltonian.h5`` = Delta H = H - H0
+plus ``hamiltonian0.h5`` = H0: the models then learn Delta H, and H0 is added back
+when computing bands (``add_h0=True``, see examples/uncertainty/).
+
 Before running, edit the "User settings" section below:
   * ``WORKDIR``: folder holding ``structures.extxyz`` and the two removal plans;
     all outputs are written there too.
@@ -59,6 +65,9 @@ FORCE_2D = False  # True forces k_z = 1 on top of the vacuum detection
 # Every frame must carry one. FORCE_2D still applies on top of it.
 KGRID_FROM_STRUCTURES = False
 
+# True: also write H0 (patched FHI-aims) and learn Delta H = H - H0 (see above).
+LEARN_DELTA_H = False
+
 SLURM_ACCOUNT = "your_account"
 JOBFLOW_PROJECT = "your_project"
 PRE_RUN = "source /path/to/your/venv/bin/activate"
@@ -86,6 +95,8 @@ aims_dft = GenerateAimsDFTData(
         "use_local_index": "false",
         "KS_method": "parallel",
         "collect_eigenvectors": "false",
+        # H0 before the SCF; the conversion then writes Delta H and H0 (ConvertAimsToDeephConfig(h0="auto"))
+        **({"output_rs_matrices_h0": ""} if LEARN_DELTA_H else {}),
     },
     **kpoints,
     force_2d=FORCE_2D,

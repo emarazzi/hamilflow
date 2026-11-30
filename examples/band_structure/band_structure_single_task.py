@@ -25,6 +25,7 @@ class TaskPaths:
     k_path_dir: Path | None
     k_path_filename: str
     output_filename: str
+    add_h0: bool = False
 
 
 def build_band_data(paths: TaskPaths):
@@ -49,7 +50,7 @@ def build_band_data(paths: TaskPaths):
             ) from auto_kpath_exc
         band_conf = get_band_conf_from_file(k_path_dir, k_path_filename=paths.k_path_filename)
 
-    hamiltonian = get_hamiltonian(workdir)
+    hamiltonian = get_hamiltonian(workdir, add_h0=paths.add_h0)
 
     band_data = SparseBandDataGenerator(hamiltonian, band_conf)
     band_data.calc_band_data()
@@ -88,6 +89,11 @@ def parse_args() -> TaskPaths:
         default="band_data.h5",
         help="HDF5 filename written inside the case directory.",
     )
+    parser.add_argument(
+        "--add-h0",
+        action="store_true",
+        help="hamiltonian.h5 holds Delta H = H - H0 (a model trained on Delta H): add hamiltonian0.h5 to it.",
+    )
     args = parser.parse_args()
     return TaskPaths(
         case_dir=args.case_dir,
@@ -95,6 +101,7 @@ def parse_args() -> TaskPaths:
         k_path_dir=args.k_path_dir,
         k_path_filename=args.k_path_filename,
         output_filename=args.output_filename,
+        add_h0=args.add_h0,
     )
 
 

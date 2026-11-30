@@ -38,6 +38,8 @@ fi
 
 CASE_DIR=${CASE_DIRS[$TASK_INDEX]}
 
+# Models trained on Delta H = H - H0: add "--add-h0" below, so that each case's
+# hamiltonian0.h5 is added to its hamiltonian.h5.
 python "$SCRIPT_DIR/band_structure_single_task.py" "$CASE_DIR" \
   --structure-filename "$STRUCTURE_FILENAME" \
   --output-filename "$OUTPUT_FILENAME"

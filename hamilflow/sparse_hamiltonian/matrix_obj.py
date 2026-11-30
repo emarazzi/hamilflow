@@ -224,17 +224,50 @@ class SparseAOMatrixObj(AOMatrixObj):
         "_dense_lin", "_dense_starts", "_csr_indices", "_csr_indptr",
     )
 
-    def _same_layout(self, other: SparseAOMatrixObj) -> bool:
-        """Whether `other`'s destination arrays are valid for this object's entries."""
+    def same_blocks(self, other: SparseAOMatrixObj) -> bool:
+        """Whether `other` stores the same blocks in the same order (atom pairs, chunk boundaries
+        and shapes, orbital counts, spin), i.e. its entries can be added to this object's one by one
+        and it has the same destination arrays. An overlap and a Hamiltonian only differ in those
+        when spinful (the overlap is expanded to block_diag(S, S), the Hamiltonian's blocks hold
+        both spins), so the matrix type is only compared then."""
         return (
-            getattr(other, "_entries_expanded", None) is not None
-            and other._is_overlap == self._is_overlap
+            (other._is_overlap == self._is_overlap or not self.spinful)
             and other.spinful == self.spinful
             and np.array_equal(other.atom_num_orbits_cumsum, self.atom_num_orbits_cumsum)
             and np.array_equal(other.atom_pairs, self.atom_pairs)
             and np.array_equal(other.bounds, self.bounds)
             and np.array_equal(other.shapes, self.shapes)
         )
+
+    def _same_layout(self, other: SparseAOMatrixObj) -> bool:
+        """Whether `other`'s destination arrays are valid for this object's entries."""
+        return getattr(other, "_entries_expanded", None) is not None and self.same_blocks(other)
+
+    def add_matrix_file(self, matrix_file_path) -> None:
+        """
+        Add the matrix stored in ``matrix_file_path`` to this one, in place (e.g. H0 to a Delta H).
+
+        The file must store the same blocks as this object's file (``same_blocks``): its entries
+        are then added one by one, in this object's stored order. Raises ``ValueError`` otherwise,
+        rather than guessing where a block of a different layout belongs.
+        """
+        if self._entries_expanded is None:
+            raise AttributeError("add_matrix_file needs the matrix values (load_matrix=True).")
+        dtype = self._entries_expanded.dtype
+        atom_pairs, bounds, shapes, entries = self._read_h5(matrix_file_path, dtype=dtype)
+        if not (
+            np.array_equal(atom_pairs, self.atom_pairs)
+            and np.array_equal(bounds, self.bounds)
+            and np.array_equal(shapes, self.shapes)
+        ):
+            raise ValueError(
+                f"{matrix_file_path} does not have the block layout (atom_pairs, chunk boundaries and shapes) "
+                f"of {self.matrix_path}, so it cannot be added to it"
+            )
+        if self._is_overlap and self.spinful:
+            # same block_diag(S, S) expansion as `_build_scatter_arrays`
+            entries = np.concatenate([entries, entries])
+        self._entries_expanded = self._entries_expanded + entries[self._entry_order]
 
     def _share_layout(self, other: SparseAOMatrixObj, entries: np.ndarray) -> None:
         """Take `other`'s (read-only) destination arrays and sort this file's entries like it."""

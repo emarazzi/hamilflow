@@ -42,6 +42,7 @@ class SparseHamiltonianObj(SparseAOMatrixObj):
         H_file_path=None,
         load_hamiltonian: bool = True,
         share_from: SparseHamiltonianObj | None = None,
+        h0_file_path=None,
     ):
         """
         ``load_hamiltonian=False`` skips reading the Hamiltonian's (large)
@@ -57,16 +58,31 @@ class SparseHamiltonianObj(SparseAOMatrixObj):
         reused if it matches (see ``SparseAOMatrixObj``), and its overlap object
         is reused as is if ``overlap.h5`` resolves to the same file (members'
         overlaps are links to the same inference input); otherwise the overlap
-        is loaded, again reusing the layout if it matches.
+        is loaded, again reusing the layout if it matches. Without
+        ``share_from``, a spinless overlap reuses this Hamiltonian's layout.
+
+        ``h0_file_path``: a ``hamiltonian0.h5`` (H0) to add to the loaded
+        Hamiltonian, for a ``hamiltonian.h5`` that holds Delta H = H - H0 (a
+        model trained on Delta H, or data converted with H0): the object then
+        represents H = Delta H + H0. It must have the Hamiltonian's block layout
+        (``SparseAOMatrixObj.add_matrix_file``). Never added implicitly: whether
+        a Hamiltonian is Delta H is known to the caller, not to the folder.
         """
+        if h0_file_path is not None and not load_hamiltonian:
+            raise ValueError("h0_file_path needs the Hamiltonian's values (load_hamiltonian=True).")
         super().__init__(data_path, H_file_path, matrix_type="hamiltonian", load_matrix=load_hamiltonian,
                          layout_from=share_from)
+        self.h0_file_path = None if h0_file_path is None else Path(h0_file_path)
+        if self.h0_file_path is not None:
+            self.add_matrix_file(self.h0_file_path)
         s_path = Path(data_path) / DEEPX_OVERLAP_FILENAME
         if share_from is not None and s_path.resolve() == Path(share_from._s_obj.matrix_path).resolve():
             s_obj = share_from._s_obj
         else:
+            # Spinless, the overlap's destination arrays are the Hamiltonian's (``same_blocks``):
+            # share them rather than build a second set.
             s_obj = SparseAOMatrixObj(data_path, matrix_type="overlap",
-                                      layout_from=None if share_from is None else share_from._s_obj)
+                                      layout_from=self if share_from is None else share_from._s_obj)
         self.assert_compatible(s_obj)
         self._s_obj = s_obj
 

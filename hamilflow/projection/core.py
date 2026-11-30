@@ -13,7 +13,9 @@ from deepx_dock.CONSTANT import (
 )
 from pymatgen.core import Structure
 
+from hamilflow._constants import DEEPX_HAMILTONIAN0_FILENAME
 from hamilflow.sparse_hamiltonian import SparseHamiltonianObj
+from hamilflow.sparse_hamiltonian.matrix_obj import SparseAOMatrixObj
 
 from .io import (
     build_reduced_output_layout,
@@ -22,7 +24,7 @@ from .io import (
 )
 from .kspace import (
     build_uniform_kmesh,
-    stream_project_to_real_space,
+    stream_project_matrices_to_real_space,
 )
 from .models import ProjectionConfig, ProjectionResult, RemovalPlanLike
 from .removal import coerce_removal_plan, resolve_indices_from_rules
@@ -76,6 +78,8 @@ def run_projection(
     By default, both Hamiltonian and overlap are written to files in config.output_dir.
     When overlap_only=True, only the overlap is processed. If write_dummy_hamiltonian=True,
     a zero-filled hamiltonian.h5 is also written to enable sequential projections.
+    A hamiltonian0.h5 (H0) in config.input_dir is projected as well, whatever
+    overlap_only is, unless config.project_h0 is False (see ``ProjectionConfig``).
     """
     t_start = time.monotonic()
 
@@ -98,8 +102,31 @@ def run_projection(
             "spinless orbitals, and the output files store real entries in spinless blocks."
         )
 
+    h0_input = config.input_dir / DEEPX_HAMILTONIAN0_FILENAME
+    h0_obj = None
+    if config.project_h0 and h0_input.exists():
+        # Same block layout as hamiltonian.h5 (deepx_dock writes both from the same indices), so the
+        # destination arrays of the loaded Delta H, or of S when Delta H is not loaded (overlap_only;
+        # spinless, as the projection requires, S has the same ones), are reused, not rebuilt.
+        h0_obj = SparseAOMatrixObj(
+            config.input_dir,
+            matrix_file_path=h0_input,
+            matrix_type="hamiltonian",
+            layout_from=obj._s_obj if config.overlap_only else obj,
+        )
+        if not h0_obj.same_blocks(obj):
+            raise ValueError(
+                f"{h0_input} does not have the block layout (atom_pairs, chunk boundaries and shapes) of "
+                f"{hamiltonian_file}: they should come from the same conversion"
+            )
+
     config.output_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(config.input_dir / DEEPX_POSCAR_FILENAME, config.output_dir / DEEPX_POSCAR_FILENAME)
+    h0_output = config.output_dir / DEEPX_HAMILTONIAN0_FILENAME
+    if h0_obj is None and h0_output.exists():
+        # left by an earlier projection into this folder: it would be taken for this Delta H's H0
+        logger.warning(f"[projection] removing the stale {h0_output}")
+        h0_output.unlink()
 
     plan_model = coerce_removal_plan(removal_plan)
     rm, plan_meta = resolve_indices_from_rules(
@@ -134,7 +161,8 @@ def run_projection(
     keep_global = [i for i in range(nb) if i not in rm]
     logger.info(
         f"[projection] {config.input_dir} -> {config.output_dir}: removing {len(rm)}/{nb} orbitals "
-        f"({config.reduction_mode}{', overlap only' if config.overlap_only else ''}), k-grid {resolved_kgrid}"
+        f"({config.reduction_mode}{', overlap only' if config.overlap_only else ''}"
+        f"{', with H0' if h0_obj is not None else ''}), k-grid {resolved_kgrid}"
     )
 
     # Only the real-space entries that end up in the output files (plus their
@@ -144,8 +172,12 @@ def run_projection(
     layout = build_reduced_output_layout(
         obj.Rijk_list, obj.atom_pairs, obj.atom_num_orbits_cumsum, keep_global
     )
-    HR_acc, SR_acc = stream_project_to_real_space(
-        obj,
+    # The overlap's T(k) is applied to every Hamiltonian-like matrix: Delta H (or H) unless
+    # overlap_only, and H0 when present.
+    h_objs = ([] if config.overlap_only else [obj]) + ([] if h0_obj is None else [h0_obj])
+    HR_accs, SR_acc = stream_project_matrices_to_real_space(
+        obj._s_obj,
+        h_objs,
         ks,
         remove_indices=rm,
         reduction_mode=config.reduction_mode,
@@ -153,8 +185,15 @@ def run_projection(
         target_flat=layout.target_flat,
         r_bounds=layout.r_bounds,
         n_workers=config.n_workers,
-        overlap_only=config.overlap_only,
     )
+    HR_acc = None if config.overlap_only else HR_accs[0]
+    H0R_acc = None if h0_obj is None else HR_accs[-1]
+    del HR_accs, h_objs, h0_obj
+
+    hamiltonian0_path = None
+    if H0R_acc is not None:
+        hamiltonian0_path = dump_reduced_entries_h5(h0_output, layout, layout.hermitize_real(H0R_acc))
+        del H0R_acc
 
     # Process and store Hamiltonian only if not overlap_only mode
     if not config.overlap_only:
@@ -207,6 +246,7 @@ def run_projection(
         "reduced_orbitals_per_atom": reduced_orbital_counts,
         "rule_plan_resolution": plan_meta,
         "overlap_imag_max_before_real_cast": overlap_imag_max,
+        "has_h0": hamiltonian0_path is not None,
     }
 
     info_path = write_reduced_info_json(
@@ -230,4 +270,5 @@ def run_projection(
         info_path=info_path,
         meta_path=meta_path,
         metadata=metadata,
+        hamiltonian0_path=hamiltonian0_path,
     )

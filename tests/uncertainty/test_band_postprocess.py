@@ -538,7 +538,7 @@ def test_from_json_reads_each_file_with_its_key(tmp_path):
     np.testing.assert_allclose(e, [1.0])
 
 
-@pytest.mark.parametrize("setting", ["align_mode", "ill_method", "ill_threshold"])
+@pytest.mark.parametrize("setting", ["align_mode", "ill_method", "ill_threshold", "add_h0"])
 def test_structures_computed_with_other_settings_are_rejected(setting):
     other = flat(1.0, ERROR)
     other[setting] = "other"

@@ -357,7 +357,7 @@ def create_zero_dataset(
     )
 
 
-def zero_h5_entries(path: Path, dataset: str = "entries") -> Path:
+def zero_h5_entries(path: Path, dataset: str = "entries", out_path: Path | None = None) -> Path:
     """
     Rewrite ``path`` with ``dataset`` replaced by a zero dataset of the same
     shape and dtype (see :func:`create_zero_dataset`).
@@ -365,9 +365,12 @@ def zero_h5_entries(path: Path, dataset: str = "entries") -> Path:
     The file is rebuilt (written next to the original, then moved over it)
     rather than edited in place, because deleting a dataset in HDF5 does not
     shrink the file. All other datasets, groups and attributes are copied.
+    With ``out_path`` the zeroed copy is written there instead and ``path`` is
+    left as it is. Returns the path written.
     """
     path = Path(path)
-    tmp_path = path.with_name(f"{path.name}.tmp")
+    out_path = path if out_path is None else Path(out_path)
+    tmp_path = out_path.with_name(f"{out_path.name}.tmp")
     with h5py.File(path, "r") as src, h5py.File(tmp_path, "w") as dst:
         for key, value in src.attrs.items():
             dst.attrs[key] = value
@@ -378,8 +381,8 @@ def zero_h5_entries(path: Path, dataset: str = "entries") -> Path:
                     zero.attrs[key] = value
             else:
                 src.copy(src[name], dst, name=name)
-    tmp_path.replace(path)
-    return path
+    tmp_path.replace(out_path)
+    return out_path
 
 
 def hermitize_real_space_blocks(mats_R: np.ndarray, Rijk_list: np.ndarray) -> np.ndarray:

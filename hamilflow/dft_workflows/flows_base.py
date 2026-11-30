@@ -25,6 +25,8 @@ from pymatgen.io.aims.sets.core import StaticSetGenerator
 from ..projection.models import ReductionMode, RemovalPlanLike
 from .aims_makers import OvlOnlyAimsMaker
 from .jobs import (
+    H0_HDF5_UNSUPPORTED,
+    H0Mode,
     build_aims_dft_job,
     collect_aims_output,
     convert_aims_to_deeph_structure,
@@ -54,17 +56,32 @@ class ConvertAimsToDeephConfig:
     """
     Configuration for the optional AIMS-to-DeepH conversion step.
 
+    ``h0="auto"`` (default): a run that has both the converged Hamiltonian and
+    H0 (patched FHI-aims, keyword ``output_rs_matrices_h0``) is converted to
+    ``hamiltonian.h5 = H - H0`` plus ``hamiltonian0.h5 = H0``; runs without H0
+    are converted as before. ``h0="off"`` ignores (throws away) H0 files. H0 in
+    HDF5 is not supported (a deepx-dock 0.9.12 bug, see
+    ``jobs.H0_HDF5_UNSUPPORTED``). See
+    :func:`~hamilflow.dft_workflows.jobs.convert_aims_to_deeph_structure`.
+
     ``dummy_hamiltonian=True`` zeroes the converted ``hamiltonian.h5`` entries
     without storing them on disk (shape and layout kept). Meant for overlap-only
     runs, where the Hamiltonian is a placeholder; set automatically by
-    ``GenerateOvlOnlyAimsToProjectedDeephData``.
+    ``GenerateOvlOnlyAimsToProjectedDeephData``, together with ``_keep_h0``
+    from that flow's ``keep_h0`` (its only control: keep the overlap-only
+    run's Hamiltonian, which is H0, as ``hamiltonian0.h5``).
     """
 
     output_dir: str | Path
     export_rho: bool = False
     export_r: bool = False
-    minus_H0: bool = False
+    h0: H0Mode = "auto"
     dummy_hamiltonian: bool = False
+    _keep_h0: bool = field(default=False, repr=False)
+
+    def __post_init__(self):
+        if self.h0 not in ("auto", "off"):
+            raise ValueError(f"h0 must be 'auto' or 'off', got {self.h0!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +115,9 @@ class ProjectDeephInputsConfig:
     structure is projected on the span of its stored R vectors,
     ``max(R) - min(R) + 1`` per direction. An explicit grid is used exactly as
     given, with a warning (see :class:`hamilflow.projection.models.ProjectionConfig`).
+
+    ``project_h0`` (default True): project each structure's ``hamiltonian0.h5``
+    (H0) when it has one, also with ``overlap_only`` (see ``ProjectionConfig``).
     """
 
     output_root: str | Path
@@ -112,6 +132,7 @@ class ProjectDeephInputsConfig:
     write_dummy_hamiltonian: bool = False
     n_workers: int | None = None
     kgrid_from_structure: bool = False
+    project_h0: bool = True
 
     def __post_init__(self):
         if self.kgrid_from_structure and self.user_kpoints_settings not in (None, {}):
@@ -221,6 +242,13 @@ class GenerateAimsDFTData:
 
     def __post_init__(self):
         merged_aims_kwargs = {**DEFAULT_AIMS_KWARGS, **self.aims_kwargs}
+        if (
+            self.aims_maker is not None
+            and "output_rs_matrices_h0" in merged_aims_kwargs
+            and str(merged_aims_kwargs.get("output_rs_matrices", "")).strip().lower() == "hdf5"
+        ):
+            # fail before any AIMS run rather than at the conversion of every structure
+            raise ValueError(H0_HDF5_UNSUPPORTED)
 
         if self.force_2d and self.force_1d:
             raise ValueError("force_2d and force_1d are mutually exclusive.")
@@ -350,8 +378,9 @@ class GenerateAimsDFTData:
                     output_dir=self.aims_to_deeph_config.output_dir,
                     export_rho=self.aims_to_deeph_config.export_rho,
                     export_r=self.aims_to_deeph_config.export_r,
-                    minus_H0=self.aims_to_deeph_config.minus_H0,
+                    h0=self.aims_to_deeph_config.h0,
                     dummy_hamiltonian=self.aims_to_deeph_config.dummy_hamiltonian,
+                    keep_h0=self.aims_to_deeph_config._keep_h0,
                     collection_output=collect_job.output,
                 ),
             )
@@ -442,6 +471,7 @@ class GenerateProjectedDeephInputs:
                 overlap_only=self.projection_config.overlap_only,
                 write_dummy_hamiltonian=self.projection_config.write_dummy_hamiltonian,
                 n_workers=self.projection_config.n_workers,
+                project_h0=self.projection_config.project_h0,
             )
             projection_job = set_projection_job_name(
                 projection_job,

@@ -39,6 +39,14 @@ class ProjectionConfig:
     ``user_kpoints_settings`` is provided, the projection core resolves the
     k-mesh from the POSCAR stored in ``input_dir`` and ignores ``kgrid``;
     ``force_2d``/``force_1d`` only apply to explicit grids.
+
+    H0: when ``input_dir`` holds ``hamiltonian0.h5`` (then ``hamiltonian.h5``
+    is Delta H = H - H0, see ``dft_workflows.jobs.convert_aims_to_deeph_structure``),
+    it is projected with the same T(k) and written to ``output_dir``, also
+    with ``overlap_only=True`` (which refers to ``hamiltonian.h5`` only): the
+    projection is linear in H, so the projected Delta H plus the projected H0
+    is the projected H. ``project_h0=False`` skips it (no ``hamiltonian0.h5``
+    in the output).
     """
 
     input_dir: Path
@@ -55,6 +63,7 @@ class ProjectionConfig:
     # Schur reductions, otherwise one worker per CPU. Always capped by the
     # available memory and the number of k-points.
     n_workers: int | None = None
+    project_h0: bool = True
 
     def __post_init__(self) -> None:
         if self.force_2d and self.force_1d:
@@ -73,11 +82,13 @@ class ProjectionResult:
     info_path: Path
     meta_path: Path
     metadata: dict[str, Any]
+    hamiltonian0_path: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "output_dir": str(self.output_dir),
             "hamiltonian_path": str(self.hamiltonian_path) if self.hamiltonian_path else None,
+            "hamiltonian0_path": str(self.hamiltonian0_path) if self.hamiltonian0_path else None,
             "overlap_path": str(self.overlap_path),
             "info_path": str(self.info_path),
             "meta_path": str(self.meta_path),

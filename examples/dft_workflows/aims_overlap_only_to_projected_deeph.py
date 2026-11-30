@@ -11,6 +11,11 @@ but still needs S in the projected basis). Compared with the full workflow:
   * the projections act on S only (``overlap_only=True``), and each stage
     writes a dummy ``hamiltonian.h5`` (``write_dummy_hamiltonian=True``),
     since the next stage reads the structure metadata from it.
+  * with ``keep_h0=True`` (default) the run's Hamiltonian, which is H0 (the run
+    stops before the SCF; patched FHI-aims, see the README), is kept as
+    ``hamiltonian0.h5`` and projected with S: models trained on Delta H = H - H0
+    need it to turn their predictions into H (``add_h0=True`` in the band
+    uncertainty). Set ``KEEP_H0 = False`` for models trained on H.
 
 Before running, edit the "User settings" section below (see
 ``aims_to_projected_deeph.py`` for the removal-plan format).
@@ -29,6 +34,7 @@ from hamilflow.dft_workflows.flows_base import (
 from hamilflow.dft_workflows.flows_core import GenerateOvlOnlyAimsToProjectedDeephData
 
 # --- User settings -----------------------------------------------------------
+KEEP_H0 = True  # keep the runs' H0 for models trained on Delta H (see above)
 WORKDIR = Path("/path/to/your/work/folder")
 STRUCTURES_FILE = WORKDIR / "structures.extxyz"
 SCHUR_REMOVAL_PLAN = WORKDIR / "removal_plan_schur.json"
@@ -107,6 +113,7 @@ maker = GenerateOvlOnlyAimsToProjectedDeephData(
     force_2d=FORCE_2D,
     collected_runs_root=WORKDIR / "aims_output_ovl",
     aims_to_deeph_config=convert_config,
+    keep_h0=KEEP_H0,
     projection_config=schur_config,
     second_projection_config=truncate_config,
 )

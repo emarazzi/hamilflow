@@ -187,3 +187,67 @@ def test_band_data_with_canonical_orthogonalization(parent):
     expected = np.stack([canonical_orthogonalization_eig(*obj.Sk_and_Hk(k)[::-1], threshold)[0] for k in ks], axis=1)
     assert np.any(expected == 1e4)  # something is cut
     np.testing.assert_allclose(gen.band_data, expected - gen.fermi_energy_before_shift, atol=1e-9)
+
+
+def test_add_h0_gives_the_bands_of_delta_h_plus_h0(tmp_path, make_synthetic_structure, kpath_file):
+    import shutil
+
+    from deepx_dock.CONSTANT import DEEPX_HAMILTONIAN_FILENAME
+
+    from hamilflow._constants import DEEPX_HAMILTONIAN0_FILENAME
+
+    full = make_synthetic_structure(tmp_path / "full")
+    h0_R = 2.0 * full.perturbation(seed=4)
+    delta = tmp_path / "delta"
+    shutil.copytree(full.path, delta)
+    full.write_hamiltonian(full.H_R - h0_R, delta / DEEPX_HAMILTONIAN_FILENAME)
+    full.write_hamiltonian(h0_R, delta / DEEPX_HAMILTONIAN0_FILENAME)
+
+    options = BandOptions(kpath=kpath_file, solver="full", n_jobs=1)
+    ref = compute_band_structure(full.path, options).band_data
+    with_h0 = compute_band_structure(delta, BandOptions(kpath=kpath_file, solver="full", n_jobs=1, add_h0=True))
+    np.testing.assert_allclose(with_h0.band_data, ref, atol=1e-9)
+    assert np.abs(compute_band_structure(delta, options).band_data - ref).max() > 1e-3
+    with pytest.raises(FileNotFoundError, match="add_h0"):
+        compute_band_structure(full.path, BandOptions(kpath=kpath_file, solver="full", n_jobs=1, add_h0=True))
+
+
+def test_add_h0_skips_folders_without_h0_and_without_it_h0_is_warned_about(tmp_path, make_synthetic_structure,
+                                                                           kpath_file, caplog):
+    from hamilflow._constants import DEEPX_HAMILTONIAN0_FILENAME
+    from hamilflow.band_structures.band_calculation import get_hamiltonian
+
+    with_h0 = make_synthetic_structure(tmp_path / "structure_0")
+    make_synthetic_structure(tmp_path / "structure_1", seed=1)
+    with_h0.write_hamiltonian(0 * with_h0.H_R, with_h0.path / DEEPX_HAMILTONIAN0_FILENAME)
+
+    with caplog.at_level("WARNING"):
+        assert find_structure_dirs(tmp_path, extra_files=(DEEPX_HAMILTONIAN0_FILENAME,)) == [with_h0.path]
+    assert any("structure_1" in r.message and DEEPX_HAMILTONIAN0_FILENAME in r.message for r in caplog.records)
+    results = run_folder(tmp_path, BandOptions(kpath=kpath_file, solver="full", n_jobs=1, add_h0=True))
+    assert list(results) == [with_h0.path] and results[with_h0.path] is None
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        compute_band_structure(with_h0.path, BandOptions(kpath=kpath_file, solver="full", n_jobs=1))
+        get_hamiltonian(with_h0.path)
+    assert len([r for r in caplog.records if "probably" in r.message]) == 2
+
+
+def test_h0_symlink_of_member_folders_is_not_warned_about(tmp_path, make_synthetic_structure, kpath_file, caplog):
+    """link_ensemble_files links hamiltonian0.h5 next to the predictions of any model, also of models trained on H:
+    a symlink says nothing about the Hamiltonian, a real file (converted or projected data) does."""
+    from hamilflow._constants import DEEPX_HAMILTONIAN0_FILENAME
+    from hamilflow.band_structures.band_calculation import get_hamiltonian
+
+    source = make_synthetic_structure(tmp_path / "inputs")
+    source.write_hamiltonian(0 * source.H_R, source.path / DEEPX_HAMILTONIAN0_FILENAME)
+    member = make_synthetic_structure(tmp_path / "member")
+    (member.path / DEEPX_HAMILTONIAN0_FILENAME).symlink_to(source.path / DEEPX_HAMILTONIAN0_FILENAME)
+
+    for folder, n_expected in ((member.path, 0), (source.path, 2)):
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            compute_band_structure(folder, BandOptions(kpath=kpath_file, solver="full", n_jobs=1))
+            get_hamiltonian(folder)
+        assert len([r for r in caplog.records if "probably Delta H" in r.message]) == n_expected, folder

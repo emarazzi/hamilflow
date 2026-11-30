@@ -309,3 +309,56 @@ def _read_maybe_gz(directory: Path, name: str) -> str:
         return (directory / name).read_text()
     with gzip.open(directory / f"{name}.gz", "rt") as f:
         return f.read()
+
+
+# --- H0 (patched FHI-aims, output_rs_matrices_h0) ----------------------------------------------------------------
+
+H0_SCALE = 0.8
+
+
+def make_fake_run_aims_with_h0(case: PipelineCase):
+    """Like make_fake_run_aims, plus an rs_hamiltonian0.out holding H0_SCALE times the recorded H."""
+    copy_outputs = make_fake_run_aims(case)
+
+    def fake_run_aims(*args, **kwargs) -> None:
+        copy_outputs(*args, **kwargs)
+        cwd = Path.cwd()
+        np.savetxt(cwd / "rs_hamiltonian0.out", H0_SCALE * np.loadtxt(cwd / "rs_hamiltonian.out"), fmt="%.16E")
+
+    return fake_run_aims
+
+
+def _entries(path: Path) -> np.ndarray:
+    with h5py.File(path, "r") as f:
+        return f["entries"][:]
+
+
+@pytest.mark.slow
+@pytest.mark.integration
+def test_h0_run_gives_delta_h_and_h0_that_add_up_to_h_at_every_stage(tmp_path, monkeypatch):
+    """
+    The same recorded run without and with an H0 file: conversion (real deepx_dock) and both projections of the
+    second give Delta H and H0 whose sum is the first's H, and H0 is H0_SCALE times it (everything is linear in H).
+    """
+    import atomate2.aims.jobs.base
+    import atomate2.aims.run
+    from jobflow.managers.local import run_locally
+
+    from hamilflow._constants import DEEPX_HAMILTONIAN0_FILENAME
+
+    for name, fake in (("plain", make_fake_run_aims(CASE)), ("h0", make_fake_run_aims_with_h0(CASE))):
+        monkeypatch.setattr(atomate2.aims.run, "run_aims", fake)
+        monkeypatch.setattr(atomate2.aims.jobs.base, "run_aims", fake)
+        root = tmp_path / name
+        (root / "jobs").mkdir(parents=True)
+        run_locally(build_pipeline(root, CASE), root_dir=root / "jobs", create_folders=True, ensure_success=True)
+
+    for stage in ("deeph_full", "deeph_projected_schur", "deeph_projected_truncated"):
+        plain, h0 = tmp_path / "plain" / stage / STRUCTURE, tmp_path / "h0" / stage / STRUCTURE
+        assert not (plain / DEEPX_HAMILTONIAN0_FILENAME).exists(), stage
+        H = _entries(plain / DEEPX_HAMILTONIAN_FILENAME)
+        delta_h, h0_entries = _entries(h0 / DEEPX_HAMILTONIAN_FILENAME), _entries(h0 / DEEPX_HAMILTONIAN0_FILENAME)
+        atol = 1e-10 * np.abs(H).max()
+        np.testing.assert_allclose(delta_h + h0_entries, H, atol=atol, err_msg=stage)
+        np.testing.assert_allclose(h0_entries, H0_SCALE * H, atol=atol, err_msg=stage)
+        np.testing.assert_array_equal(_entries(h0 / DEEPX_OVERLAP_FILENAME), _entries(plain / DEEPX_OVERLAP_FILENAME))

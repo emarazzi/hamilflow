@@ -126,6 +126,7 @@ class GenerateAimsToProjectedDeephData:
                     overlap_only=self.projection_config.overlap_only,
                     write_dummy_hamiltonian=self.projection_config.write_dummy_hamiltonian,
                     n_workers=self.projection_config.n_workers,
+                    project_h0=self.projection_config.project_h0,
                     deeph_conversion_output=dft_outputs["deeph"],
                 )
                 projection_job = set_projection_job_name(
@@ -156,6 +157,7 @@ class GenerateAimsToProjectedDeephData:
                         overlap_only=self.second_projection_config.overlap_only,
                         write_dummy_hamiltonian=self.second_projection_config.write_dummy_hamiltonian,
                         n_workers=self.second_projection_config.n_workers,
+                        project_h0=self.second_projection_config.project_h0,
                         upstream_projection_output=projection_job.output,
                     )
                     second_projection_job = set_projection_job_name(
@@ -202,6 +204,16 @@ class GenerateOvlOnlyAimsToProjectedDeephData:
 
     AIMS run/collect using ``OvlOnlyAimsMaker`` -> optional AIMS-to-DeepH
     conversion (required here) -> projection -> optional second projection stage.
+
+    The runs stop before the SCF (``output_rs_matrices_stop``), so their
+    Hamiltonian is H0, the Hamiltonian of the superposition of free-atom
+    densities (patched FHI-aims, see the README). With ``keep_h0=True`` (the
+    default) it is kept as ``hamiltonian0.h5`` and projected like the overlap,
+    next to a zero ``hamiltonian.h5`` placeholder: the inference inputs of
+    models trained on Delta H = H - H0 then carry the H0 their predictions are
+    added to (``add_h0`` in ``hamilflow.uncertainty`` and
+    ``hamilflow.band_structures``). ``keep_h0=False`` keeps only the zero
+    placeholder, as for models trained on H.
     """
 
     projection_config: ProjectDeephInputsConfig
@@ -226,11 +238,12 @@ class GenerateOvlOnlyAimsToProjectedDeephData:
     collected_runs_root: str | Path = "./aims_calculations"
     source_run_dirs: list[str | Path] | None = None
     aims_to_deeph_config: ConvertAimsToDeephConfig | None = None
+    keep_h0: bool = True
 
     def _build_dft_data_flow(self) -> GenerateAimsDFTData:
-        # The overlap-only Hamiltonian is a placeholder: store it as zeros.
+        # The overlap-only Hamiltonian is a placeholder: store it as zeros (after keeping it as H0).
         aims_to_deeph_config = (
-            replace(self.aims_to_deeph_config, dummy_hamiltonian=True)
+            replace(self.aims_to_deeph_config, dummy_hamiltonian=True, _keep_h0=self.keep_h0)
             if self.aims_to_deeph_config is not None
             else None
         )
@@ -328,6 +341,7 @@ class GenerateTwoStepProjectedDeephInputs:
                     overlap_only=self.first_projection_config.overlap_only,
                     write_dummy_hamiltonian=self.first_projection_config.write_dummy_hamiltonian,
                     n_workers=self.first_projection_config.n_workers,
+                    project_h0=self.first_projection_config.project_h0,
                 ),
             )
             first_job = set_projection_job_name(
@@ -356,6 +370,7 @@ class GenerateTwoStepProjectedDeephInputs:
                     overlap_only=self.second_projection_config.overlap_only,
                     write_dummy_hamiltonian=self.second_projection_config.write_dummy_hamiltonian,
                     n_workers=self.second_projection_config.n_workers,
+                    project_h0=self.second_projection_config.project_h0,
                     upstream_projection_output=first_job.output,
                 ),
             )

@@ -9,7 +9,7 @@ same structures, it tells how well the ensemble spread tracks the true error
 
 Run ``ensemble_band_uncertainty.py`` first with the same settings: it prepares
 the model folders and writes the averaged Hamiltonians reused here. Keep
-KPOINTS_SETTINGS, FORCE_2D, ILL_METHOD and ILL_THRESHOLD identical in both scripts, so that
+KPOINTS_SETTINGS, FORCE_2D, ILL_METHOD, ILL_THRESHOLD and ADD_H0 identical in both scripts, so that
 error and uncertainty refer to the same states.
 
 The error is always computed by diagonalizing the averaged and the DFT
@@ -65,6 +65,10 @@ FORCE_2D = False  # force k_z = 1 on top of the vacuum detection (rarely needed 
 ILL_METHOD = "canonical"
 ILL_THRESHOLD = 3e-3
 OUTPUT_JSON = "error_vs_dft.json"
+# True for models trained on Delta H = H - H0, as in ensemble_band_uncertainty.py: H0 is then
+# added to the averaged Hamiltonian and to the DFT reference, whose folders (DFT_ROOT/<structure>)
+# must hold Delta H and hamiltonian0.h5 (data converted with H0).
+ADD_H0 = False
 # -----------------------------------------------------------------------------
 
 # Show hamilflow's progress messages on stdout (the SLURM .out file) and save
@@ -87,6 +91,7 @@ calc = BandUncertaintyCalculator(
     kpoints_force_2d=FORCE_2D,
     ill_method=ILL_METHOD,
     ill_threshold=ILL_THRESHOLD,
+    add_h0=ADD_H0,
 )
 calc.compare_averaged_to_dft_parallel(
     model_dirs=model_dirs,

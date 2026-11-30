@@ -4,6 +4,8 @@ from collections.abc import Iterable, Sequence
 from glob import glob
 from pathlib import Path
 
+from .._constants import DEEPX_HAMILTONIAN0_FILENAME
+
 logger = logging.getLogger(__name__)
 
 
@@ -24,12 +26,15 @@ def link_ensemble_files(
     dst_parent: Path,
     hamiltonian_pred_name: str = "hamiltonian_pred.h5",
     hamiltonian_name: str = "hamiltonian.h5",
-    symlink_files: Sequence[str] = ("POSCAR", "info.json", "overlap.h5"),
+    symlink_files: Sequence[str] = ("POSCAR", "info.json", "overlap.h5", DEEPX_HAMILTONIAN0_FILENAME),
 ):
     """For each structure path, ensure ensemble files are placed under dst_parent/ensemble_dir/<structure.name>.
 
     - If <dst>/hamiltonian.h5 is missing but <dst>/hamiltonian_pred.h5 exists, rename it.
-    - Create symlinks for the files in `symlink_files` from the source structure into the dst.
+    - Create symlinks for the files in `symlink_files` from the source structure into the dst
+      (those the source has). ``hamiltonian0.h5`` (H0) is among them by default: it is only used
+      when asked for (``add_h0`` of ``BandUncertaintyCalculator``), for models trained on
+      Delta H = H - H0.
     """
     ensemble_dir = Path(ensemble_dir)
     dst_parent = Path(dst_parent)

@@ -14,6 +14,7 @@ import numpy as np
 import spglib
 import threadpoolctl
 
+from hamilflow._constants import DEEPX_HAMILTONIAN0_FILENAME
 from hamilflow.cpus import (
     available_cpu_count,
     available_memory_bytes,
@@ -111,7 +112,8 @@ class BandUncertaintyCalculator:
     - `aligned_hamiltonian_dir`: with `align_mode="matrix"`, if given, the aligned Hamiltonians
       are also written there (`model_<k>/<structure>/` for the members in `compute`,
       `average_to_dft/<structure>/` for the average in `compare_averaged_to_dft`), with the shift
-      stored as an attribute. Not needed for the uncertainty itself; off by default.
+      stored as an attribute. Not needed for the uncertainty itself; off by default. With
+      `add_h0` they are Delta H - c S, with the structure's `hamiltonian0.h5` linked next to them.
     - `ill_method`: None, "orbital_removal" or "canonical" -- handling of an ill-conditioned
       overlap, applied to every diagonalization (members, averaged Hamiltonian, DFT). Both depend
       on S only, so all spectra of a structure are computed in the same reduced basis; the removed
@@ -176,6 +178,16 @@ class BandUncertaintyCalculator:
       per member and k-point, and the averaged Hamiltonian's eigenvectors of all bands are kept
       during the member loop instead of the window's only. Stops being valid where an outside
       band comes close to a window band, i.e. at the window edges.
+    - `add_h0`: for models trained on Delta H = H - H0 (data converted with H0, see
+      `dft_workflows.jobs.convert_aims_to_deeph_structure`), whose `hamiltonian.h5` files hold
+      Delta H: H0 is added to every Hamiltonian before it is diagonalized, so the bands are those
+      of H. H0 is read from `<structure dir>/<h0_name>` (default `hamiltonian0.h5`, linked into
+      each member's folder by `ensemble_io.link_ensemble_files`): the member's folder for each
+      member, the first member's for the averaged Hamiltonian and the DFT folder in
+      `compare_averaged_to_dft` (whose `hamiltonian.h5` must then be Delta H too). A missing H0 is
+      an error. Off by default: whether a Hamiltonian is Delta H is never guessed from the files.
+      The rigid shifts and the averaging work on the stored Delta H: H0 cancels in every
+      difference of two Hamiltonians of the same structure, so they are the same as for H.
     """
 
     grid_mesh: tuple[int, int, int] = (2, 2, 2)
@@ -197,6 +209,8 @@ class BandUncertaintyCalculator:
     n_bands_above: int | None = None
     window_e: float | None = None
     downfold: bool = True
+    add_h0: bool = False
+    h0_name: str = DEEPX_HAMILTONIAN0_FILENAME
 
     _ILL_FILL_VALUE = 1e4
 
@@ -231,7 +245,26 @@ class BandUncertaintyCalculator:
             settings.update(method=self.method, n_bands_below=self.n_bands_below,
                             n_bands_above=self.n_bands_above, window_e=self.window_e,
                             downfold=self.downfold)
+        # only added when set, likewise
+        if self.add_h0:
+            settings.update(add_h0=True)
         return settings
+
+    def _hamiltonian_obj(self, structure_dir: Path, H_file_path=None,
+                         share_from: SparseHamiltonianObj | None = None) -> SparseHamiltonianObj:
+        """`SparseHamiltonianObj` of `structure_dir` (its `hamiltonian.h5`, or `H_file_path`), with
+        that folder's H0 added when `add_h0`."""
+        h0_path = None
+        if self.add_h0:
+            h0_path = Path(structure_dir) / self.h0_name
+            if not h0_path.exists():
+                raise FileNotFoundError(
+                    f"add_h0 is set but {h0_path} does not exist: link the inference inputs' {self.h0_name} "
+                    "into the member folders (ensemble_io.link_ensemble_files), or unset add_h0 for models "
+                    "trained on H"
+                )
+        return SparseHamiltonianObj(structure_dir, H_file_path=H_file_path, share_from=share_from,
+                                    h0_file_path=h0_path)
 
     def make_ill_handler(self, h_obj, ks, n_jobs: int = -1, parallel_k: bool = True):
         """`IllConditionedHandler` for one structure, or None if `ill_method` is None.
@@ -369,25 +402,32 @@ class BandUncertaintyCalculator:
         there. `info.json`/`overlap.h5` are read from the first model dir, since those are
         structure-level (not per-model) and identical across the ensemble. `share_from` (an
         already loaded Hamiltonian of the structure) is passed on to `SparseHamiltonianObj`.
+        The stored average is of the files as they are (Delta H with `add_h0`); H0, from the
+        first model dir too, is added only to the returned object.
         """
         model_paths = [Path(d) / structure_name / self.hamiltonian_name for d in model_dirs]
         avg_path = self._resolve_average_hamiltonian_path(structure_name, model_paths, average_hamiltonian_dir)
-        return SparseHamiltonianObj(Path(model_dirs[0]) / structure_name, H_file_path=avg_path,
-                                    share_from=share_from)
+        return self._hamiltonian_obj(Path(model_dirs[0]) / structure_name, H_file_path=avg_path,
+                                     share_from=share_from)
 
     def _fit_and_save(self, h_paths, ref_path, overlap_dir, labels, structure_name, aligned_to):
         """Rigid shifts of `h_paths` relative to `ref_path` (overlap from `overlap_dir`); with
         `aligned_hamiltonian_dir` set, also write each aligned Hamiltonian under
-        `<aligned_hamiltonian_dir>/<label>/<structure>/`."""
+        `<aligned_hamiltonian_dir>/<label>/<structure>/`. With `add_h0` the files hold Delta H (the
+        shift is fitted on them: H0 cancels in the difference), so the aligned one is Delta H - c S
+        and `overlap_dir`'s H0 (the structure's) is linked next to it."""
         s_path = Path(overlap_dir) / self.overlap_name
         rigid = fit_rigid_shifts(h_paths, ref_path, s_path, self.batch_entries)
         if self.aligned_hamiltonian_dir is not None:
             for h_path, label, r in zip(h_paths, labels, rigid):
+                out_path = Path(self.aligned_hamiltonian_dir) / label / structure_name / self.hamiltonian_name
                 write_aligned_hamiltonian(
-                    h_path, s_path, r["c_eV"],
-                    Path(self.aligned_hamiltonian_dir) / label / structure_name / self.hamiltonian_name,
-                    aligned_to=aligned_to, batch_entries=self.batch_entries,
+                    h_path, s_path, r["c_eV"], out_path, aligned_to=aligned_to, batch_entries=self.batch_entries,
                 )
+                if self.add_h0:
+                    h0_link = out_path.parent / self.h0_name
+                    h0_link.unlink(missing_ok=True)
+                    h0_link.symlink_to((Path(overlap_dir) / self.h0_name).resolve())
         return rigid
 
     @staticmethod
@@ -451,7 +491,7 @@ class BandUncertaintyCalculator:
         log_models: bool = False,
     ) -> dict:
         """`_structure_uncertainty` for `method="projected"`."""
-        ref_obj = SparseHamiltonianObj(model_dirs[0] / structure_name)
+        ref_obj = self._hamiltonian_obj(model_dirs[0] / structure_name)
         mesh = self.resolve_mesh(ref_obj)
         ks, weights, anchor_k_idx = self.build_irreducible_kpoints(ref_obj, mesh, self.symprec)
         ill_handler = self.make_ill_handler(ref_obj, ks, n_jobs=n_jobs, parallel_k=parallel_k)
@@ -499,7 +539,7 @@ class BandUncertaintyCalculator:
         for i_model, model in enumerate(model_dirs):
             t_model = time.monotonic()
             # member 0 is the reference; the others share its block layout and overlap
-            h_obj = ref_obj if i_model == 0 else SparseHamiltonianObj(model / structure_name, share_from=ref_obj)
+            h_obj = ref_obj if i_model == 0 else self._hamiltonian_obj(model / structure_name, share_from=ref_obj)
             c_m = rigid[i_model]["c_eV"]
             # the sparse C^dag H product beats dense GEMM only for a sparse enough H(k); on the
             # GPU, dense GEMM always wins
@@ -584,7 +624,7 @@ class BandUncertaintyCalculator:
             return self._projected_structure_uncertainty(
                 structure_name, model_dirs, average_hamiltonian_dir, n_jobs, parallel_k, log_models
             )
-        ref_obj = SparseHamiltonianObj(model_dirs[0] / structure_name)
+        ref_obj = self._hamiltonian_obj(model_dirs[0] / structure_name)
         mesh = self.resolve_mesh(ref_obj)
         ks, weights, anchor_k_idx = self.build_irreducible_kpoints(ref_obj, mesh, self.symprec)
         ill_handler = self.make_ill_handler(ref_obj, ks, n_jobs=n_jobs, parallel_k=parallel_k)
@@ -594,7 +634,7 @@ class BandUncertaintyCalculator:
         for i_model, model in enumerate(model_dirs):
             t_model = time.monotonic()
             # member 0 is the reference; the others share its block layout and overlap
-            h_obj = ref_obj if i_model == 0 else SparseHamiltonianObj(model / structure_name, share_from=ref_obj)
+            h_obj = ref_obj if i_model == 0 else self._hamiltonian_obj(model / structure_name, share_from=ref_obj)
             raws.append(h_obj.diag(ks, **diag_kwargs))
             del h_obj
             if log_models:
@@ -1030,7 +1070,14 @@ class BandUncertaintyCalculator:
         reset_peak_rss()
         logger.info(f"[{structure_name}] starting comparison to DFT (pid={os.getpid()})")
 
-        dft_obj = SparseHamiltonianObj(dft_root / structure_name)
+        if not self.add_h0 and (dft_root / structure_name / self.h0_name).exists():
+            # only the DFT folder: member folders get hamiltonian0.h5 linked whatever the models learned
+            logger.warning(
+                f"[{structure_name}] {dft_root / structure_name} has {self.h0_name}, so its {self.hamiltonian_name} "
+                "is probably Delta H = H - H0 (converted with H0), but add_h0 is not set: its eigenvalues are "
+                "not those of H. Set add_h0=True for models trained on Delta H."
+            )
+        dft_obj = self._hamiltonian_obj(dft_root / structure_name)
 
         mesh = self.resolve_mesh(dft_obj)
         ks, weights, anchor_k_idx = self.build_irreducible_kpoints(dft_obj, mesh, self.symprec)
