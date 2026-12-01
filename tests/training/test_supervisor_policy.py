@@ -744,24 +744,28 @@ def two_members_one_mistuned(root):
     return logs, exits
 
 
-def test_w3_the_pool_cannot_act_on_is_suppressed_for_the_next_round(tmp_path):
+def test_a_member_that_stopped_itself_is_alert_only_from_then_on(tmp_path):
+    """Its watchdog stopped fold 1 for a patience too large; the pool has no suggestion: it resumes with the
+    shared settings, and its watchdog only alerts on W3 for the rest of the cycle (no stop -> resume -> stop)."""
     logs, exits = two_members_one_mistuned(tmp_path)
     cfg = SupervisorConfig(actions={"retune": "auto"})
     decision = decide(logs, exits, cfg)
     assert decision.analysis.suggested is None
-    assert decision.actions[1].action == "resume"
-    assert decision.live_actions == {1: {"retune": "off"}, 2: {}}
+    action = decision.actions[1]
+    assert action.action == "resume" and "no pooled retune: no pooled suggestion" in action.reason
+    assert decision.live_actions == {1: {"retune": "ask"}, 2: {}}
     record = append_history(new_history(), decision)["rounds"][0]["members"]["1"]
-    assert record["live_actions"] == {"retune": "off"}  # kept in state.json
-    # retune ask: the watchdog only alerts, nothing to suppress
-    assert decide(logs, exits, SupervisorConfig()).live_actions[1] == {}
+    assert (record["live_actions"], record["w3_stopped"]) == ({"retune": "ask"}, True)  # kept in state.json
+    # retune ask: the watchdog only alerts anyway, nothing to override; the stop is still recorded
+    asked = decide(logs, exits, SupervisorConfig())
+    assert asked.live_actions[1] == {} and asked.actions[1].w3_stopped
 
 
-def test_w3_suppression_ends_with_the_retune_once_the_pool_can_act(tmp_path):
+def test_the_self_stop_stays_muted_after_the_pooled_retune(tmp_path):
     logs, exits = two_members_one_mistuned(tmp_path)
     cfg = SupervisorConfig(actions={"retune": "auto"})
     history = append_history(new_history(), decide(logs, exits, cfg))
-    # round 2: fold 2 reached its plateau, fold 1 trained on (W3 suppressed) to walltime
+    # round 2: fold 2 reached its plateau, fold 1 trained on (alert only) to walltime
     logs[1].append(member_log(tmp_path, 1, decay_then_noise()[-50:], round_=2, continued_from=f"/x/{RUN}",
                               load_model_type="latest", continuation=KEPT_OPTIMIZER, first_epoch=401))
     plateau = still_improving(400)[-1] * 10 ** (0.02 * np.random.default_rng(3).standard_normal(300))
@@ -771,12 +775,28 @@ def test_w3_suppression_ends_with_the_retune_once_the_pool_can_act(tmp_path):
     decision = decide(logs, exits, cfg, history)
     assert decision.analysis.suggested is not None
     assert decision.actions[1].action == "retune"
-    assert decision.live_actions[1] == {}
+    assert decision.live_actions[1] == {"retune": "ask"}  # once per member and cycle
+    assert decision.actions[1].w3_stopped and not decision.actions[2].w3_stopped
+
+
+def test_a_history_from_before_w3_stopped_does_not_count_as_a_self_stop(tmp_path):
+    """state.json written by the earlier supervisor: no w3_stopped key, {"retune": "off"} for a W3 of either kind
+    that stopped the round. Not a self-stop: the member may stop itself once more under the new rules."""
+    logs, exits = two_members_one_mistuned(tmp_path)
+    cfg = SupervisorConfig(actions={"retune": "auto"})
+    history = append_history(new_history(), decide(logs, exits, cfg))
+    for record in history["rounds"][0]["members"].values():
+        record.pop("w3_stopped")
+    history["rounds"][0]["members"]["1"]["live_actions"] = {"retune": "off"}
+    walltime = {j: ExitInfo("walltime", -2, str(logs[j][0].parent), 400, 400) for j in (1, 2)}
+    decision = decide(logs, walltime, cfg, history)
+    assert decision.live_actions == {1: {}, 2: {}}
+    assert not decision.actions[1].w3_stopped
 
 
 def test_a_member_too_short_to_judge_is_left_out_of_the_pooled_scan(tmp_path):
-    """Two members (an even count): one long with an onset, one stopped after 25 epochs (e.g. by another's
-    STOP_ROUND). The short one used to make the median "never" and the suggestion vanish."""
+    """Two members (an even count): one long with an onset, one stopped after 25 epochs (e.g. it started
+    late, queued for a GPU). The short one used to make the median "never" and the suggestion vanish."""
     logs = {1: [member_log(tmp_path, 1, decay_then_noise())], 2: [member_log(tmp_path, 2, decay_then_noise(25))]}
     exits = {j: ExitInfo("walltime", -2, str(logs[j][0].parent), 10, 10) for j in (1, 2)}
     analysis = decide(logs, exits).analysis
@@ -857,3 +877,78 @@ def test_the_suggested_rtol_is_the_logs_one_or_the_closest_usable():
     assert pick_suggestion(pool, 0.1) is s[0.05]  # the cluster case: 0.1 unusable -> 0.05, not 0.01
     assert pick_suggestion(pool, 0.015) is s[0.02]
     assert pick_suggestion([never], 0.1) is None
+
+
+# ---------------------------------- pooled retune on a quorum ----------------------------------
+
+
+def _late(root, fold, n=25):
+    """A member that started late (queued for a GPU): too few epochs for an onset, left out of the pooled scan."""
+    return [member_log(root, fold, decay_then_noise(n))]
+
+
+def _walltime(logs):
+    return {j: ExitInfo("walltime", -2, str(fold_logs[-1].parent), 10, 10) for j, fold_logs in logs.items()}
+
+
+def test_config_validates_the_quorum():
+    assert SupervisorConfig().retune_quorum == 0.5
+    with pytest.raises(ValueError, match="retune_quorum"):
+        SupervisorConfig(retune_quorum=0.0)
+    with pytest.raises(ValueError, match="retune_quorum"):
+        SupervisorConfig(retune_quorum=1.5)
+    older = {k: v for k, v in SupervisorConfig().to_dict().items() if k != "retune_quorum"}  # an older state.json
+    assert SupervisorConfig.from_dict(older).retune_quorum == 0.5
+
+
+def test_one_member_past_its_onset_does_not_retune_the_others(tmp_path):
+    """Fold 1 has an onset and a patience far too large; folds 2 and 3 started late. The pool has a
+    suggestion (from fold 1 alone) but 1/3 members past the onset is below the quorum: nobody is retuned."""
+    logs = {1: [member_log(tmp_path, 1, decay_then_noise())], 2: _late(tmp_path, 2), 3: _late(tmp_path, 3)}
+    exits = {**_walltime(logs), 1: ExitInfo("live_rule", 0, str(logs[1][0].parent), 400, 400, "mistuned",
+                                            "patience too large: still at the initial LR")}
+    decision = decide(logs, exits, SupervisorConfig(actions={"retune": "auto"}))
+    assert decision.analysis.suggested is not None
+    assert [decision.actions[j].action for j in (1, 2, 3)] == ["resume"] * 3
+    assert "no quorum: 1/3 members past the onset (quorum 0.5)" in decision.actions[1].reason
+    assert decision.live_actions[1] == {"retune": "ask"}  # it stopped itself once: alert only from now on
+
+
+def test_a_quorum_retunes_every_member_still_at_its_first_lr(tmp_path):
+    """Folds 1 and 2 past their onset at a patience far too large (2/3 >= 0.5): the pooled retune applies to all
+    members still at their schedule's first LR, the late fold 3 included: the ensemble keeps one schedule."""
+    logs = {1: [member_log(tmp_path, 1, decay_then_noise(seed=1))],
+            2: [member_log(tmp_path, 2, decay_then_noise(seed=2))], 3: _late(tmp_path, 3)}
+    decision = decide(logs, _walltime(logs), SupervisorConfig(actions={"retune": "auto"}))
+    s = decision.analysis.suggested
+    for j in (1, 2, 3):
+        action = decision.actions[j]
+        assert action.action == "retune", (j, action.reason)
+        assert action.fold_overrides["process"]["train"]["scheduler"]["patience"] == s.patience
+
+
+def test_exactly_the_quorum_is_enough(tmp_path):
+    logs = {1: [member_log(tmp_path, 1, decay_then_noise())], 2: _late(tmp_path, 2)}
+    assert decide(logs, _walltime(logs)).actions[1].action == "retune"  # 1/2 = 0.5
+    assert decide(logs, _walltime(logs), SupervisorConfig(retune_quorum=0.6)).actions[1].action == "resume"
+
+
+def test_members_without_logs_count_in_the_quorum(tmp_path):
+    """A member that crashed before its first epoch is still a member: 1 of 3 is below the quorum."""
+    logs = {1: [member_log(tmp_path, 1, decay_then_noise())], 2: _late(tmp_path, 2), 3: []}
+    exits = {**_walltime({1: logs[1], 2: logs[2]}), 3: None}
+    assert decide(logs, exits).actions[1].action == "resume"
+
+
+def test_a_patience_too_small_is_no_retune(tmp_path):
+    """Fold 1 reduced before any onset (too small, its own W3); fold 2 is past its onset at a patience that
+    matches the pool. The LR of fold 1 already dropped: it resumes with its settings."""
+    val = 10 ** (-2 - 0.01 * np.arange(300))
+    small = member_log(tmp_path, 1, val, scale=np.r_[np.ones(119), np.full(181, 0.5)])
+    probe = member_log(tmp_path, 9, decay_then_noise())
+    s = decide({9: [probe]}, _walltime({9: [probe]})).analysis.suggested
+    matched = member_log(tmp_path, 2, decay_then_noise(), patience=s.patience, cooldown=s.cooldown, rtol=s.rtol)
+    logs = {1: [small], 2: [matched]}
+    action = decide(logs, _walltime(logs), SupervisorConfig(actions={"retune": "auto"})).actions[1]
+    assert action.action == "resume"
+    assert action.fold_overrides["process"]["train"]["scheduler"]["patience"] == 120

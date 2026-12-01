@@ -294,14 +294,28 @@ def test_off_neither_stops_nor_alerts(fold):
     assert "alert" not in journal
 
 
-def test_mistuned_auto_stops_the_round(fold):
-    """Patience 120 and still at the initial LR well after the onset: W3, retune = auto."""
+def test_patience_too_large_auto_stops_this_member_only(fold):
+    """Patience 120 and still at the initial LR well after the onset: W3, retune = auto. The member stops
+    itself; the round is not stopped (no STOP_ROUND: the retune is pooled at the end of the round)."""
     val = list(decay_then_noise(n_epochs=600))
     info, journal = run(fold, {"n_epochs": 600, "val": val, "epoch_s": 0.002}, actions={"retune": "auto"})
     assert (info.reason, info.live_status) == ("live_rule", "mistuned")
     assert "patience too large" in info.live_reason
-    assert (fold[2] / "STOP_ROUND").exists()
-    assert "wrote STOP_ROUND" in journal
+    assert not (fold[2] / "STOP_ROUND").exists()
+    assert "this member stops itself" in journal
+
+
+def test_patience_too_small_auto_only_alerts(fold):
+    """The first reduction while the loss still clearly improves: the LR already dropped, training on is
+    harmless, so even with retune = auto the watchdog only alerts."""
+    n = 300
+    val = [float(v) for v in 10 ** (-2 - 0.01 * np.arange(n))]
+    scale = [1.0] * 119 + [0.5] * (n - 119)
+    info, journal = run(fold, {"n_epochs": n, "val": val, "scale": scale, "epoch_s": 0.002},
+                        actions={"retune": "auto"})
+    assert info.reason == "finished"
+    assert journal.count("alert: mistuned: patience too small") == 1
+    assert not (fold[2] / "STOP_ROUND").exists()
 
 
 def stop_later(round_dir, delay=0.5):
@@ -393,7 +407,10 @@ def test_stop_round_wait_yields_to_a_hard_stop(fold):
     assert "training on until the first one" in journal
 
 
-def test_live_actions_keep_w3_from_stopping_the_round_again(fold):
+@pytest.mark.parametrize("mode", ["ask", "off"])
+def test_live_actions_keep_w3_from_stopping_the_member_again(fold, mode):
+    """"ask": a member that stopped itself once only alerts afterwards; "off": what an earlier supervisor
+    passed (jobs already stored in jobflow-remote), neither stop nor alert."""
     val = list(decay_then_noise(n_epochs=600))
     fold_dir, toml, round_dir = fold
     spec = fold_dir.parent / "spec_live.json"
@@ -401,10 +418,12 @@ def test_live_actions_keep_w3_from_stopping_the_round_again(fold):
                                 "pidfile": str(fold_dir.parent / "pid_live")}))
     cfg = SupervisorConfig(train_command=[sys.executable, str(FAKE), "{toml}", str(spec)], poll_s=0.05,
                            stop_grace=0.5, kill_grace=0.3, checkpoint_settle_s=0.05, actions={"retune": "auto"})
-    info = run_supervised(toml, fold_dir, [], cfg, round_dir, 1, end_time=None, live_actions={"retune": "off"})
+    info = run_supervised(toml, fold_dir, [], cfg, round_dir, 1, end_time=None, live_actions={"retune": mode})
     assert info.reason == "finished"
     assert not (round_dir / "STOP_ROUND").exists()
-    assert "live rules overridden for this member" in (round_dir / "watchdog_1.log").read_text()
+    journal = (round_dir / "watchdog_1.log").read_text()
+    assert "live rules overridden for this member" in journal
+    assert ("alert: mistuned: patience too large" in journal) == (mode == "ask")
 
 
 def test_survivors_of_a_wrapper_that_exits_are_killed(fold):
@@ -572,3 +591,24 @@ def test_inference_needs_only_the_params_best(tmp_path):
     (tmp_path / "model" / "states" / "best.pytree" / "epoch_9.orbax-checkpoint-tmp-1").mkdir()
     assert last_checkpoint_epoch(tmp_path, settle_s=0.0, kind="best") is None
     assert last_checkpoint_epoch(tmp_path, settle_s=0.0, kind="best", parts=("params",)) == 9
+
+
+def test_a_late_member_is_not_stopped_by_another_members_patience_rule(fold, tmp_path):
+    """Member 1 stops itself for a patience too large while member 2 is still queued; member 2 then starts in
+    the same round and trains to its end: nothing a member's rule writes stops another member."""
+    first, _ = run(fold, {"n_epochs": 600, "val": list(decay_then_noise(n_epochs=600)), "epoch_s": 0.002},
+                   actions={"retune": "auto"})
+    assert (first.reason, first.live_status) == ("live_rule", "mistuned")
+    _, _, round_dir = fold
+    late_dir = tmp_path / "train_2"
+    toml = write_train_toml({
+        "data": {"inputs_dir": "/inputs", "outputs_dir": "./outputs_r1", "model_save": {"latest_interval": 10}},
+        "process": {"train": {"scheduler": {"patience": 120, "cooldown": 50}}},
+    }, late_dir, filename="train_r1.toml")
+    spec = tmp_path / "spec_late.json"
+    spec.write_text(json.dumps({"n_epochs": 30, "epoch_s": 0.01, "pidfile": str(tmp_path / "pid_late")}))
+    cfg = SupervisorConfig(train_command=[sys.executable, str(FAKE), "{toml}", str(spec)], poll_s=0.05,
+                           stop_grace=0.5, kill_grace=0.3, checkpoint_settle_s=0.05, actions={"retune": "auto"})
+    late = run_supervised(toml, late_dir, [], cfg, round_dir, 2, end_time=None)
+    assert late.reason == "finished" and late.last_epoch == 30
+    assert sorted(p.name for p in round_dir.iterdir() if p.name.startswith("STOP")) == []

@@ -194,8 +194,10 @@ def _apply_sets(proposal: dict, sets: Sequence[str], state: Mapping, out) -> Non
                 last = runs[-1] if runs else {}
                 cont, overrides = plain_resume(j, state["members"][str(j)]["logs"], last.get("run_dir"),
                                                last.get("exit"), cfg, state["base_overrides"])
+                # live_actions kept: a member that stopped itself once for a patience too large stays alert-only
                 member.update(action="resume", cause="user", reason="resume (set by the user)",
-                              continue_from=cont, fold_overrides=overrides, live_actions={})
+                              continue_from=cont, fold_overrides=overrides,
+                              live_actions=member.get("live_actions", {}))
             else:
                 raise ValueError(f"--set {item!r}: action can be resume, done or give_up here; for a retune or "
                                  "a restart edit the proposal (--edit)")

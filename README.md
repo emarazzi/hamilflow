@@ -101,7 +101,8 @@ breaks. Use `hamilflow-train-supervisor stop` (it writes `STOP_ROUND` or `STOP_J
 member's first `latest` checkpoint, so that no member is sent back to its round's start; `STOP_J` stops
 member J at once. `finish` ends the cycle after the current round.
 
-**Workers.** `train_worker` (GPU, runs `deeph-train`) and `supervise_worker` (light) are both required.
+**Workers.** `train_worker` (GPU, runs `deeph-train`) and `supervise_worker` (light) are both required;
+`graph_worker` (CPU, the graph job, see below) is optional.
 The light worker runs on the login node: it must see the cycle dir, and the `jf runner` must stay up. Its
 jobs only parse logs and write small TOML/JSON files, in seconds. DeepH lives in its own venv:
 `train_command` is a template like `["bash", "-c", "source /path/deeph-venv/bin/activate && exec deeph-train
@@ -126,10 +127,40 @@ jobs a time limit well above 900 s plus the start-up (graph loading and JIT take
 
 A non-finite loss always stops the run, whatever the policy; restarting it follows `divergence`.
 
-A retune happens when a member's own live rule finds its patience too large or too small, or when the
-pooled suggestion's patience differs from the member's by more than `retune_threshold` (50 %) **while the
-member's current schedule is still at its first LR**. Once that schedule has reduced the LR the pooled
-suggestion leaves it alone, and a different suggested `rtol` alone is no reason to retune.
+**Retunes are pooled, at the end of a round.** No member stops the others: a live rule stops at most its own
+member, and `STOP_ROUND` only comes from you. A member still at its initial LR well past its noise onset
+(patience too large: it would only waste its GPU) stops itself, once per cycle; afterwards that rule only
+alerts for it, so it cannot stop, resume and stop again every round. A first LR reduction while the loss
+still clearly improves (patience too small) only alerts: the LR already dropped. At the end of the round the
+retune is decided once for the ensemble, from the pooled suggestion, and only with a quorum: at least
+`retune_quorum` (0.5) of the cycle's members past their noise onset, so one difficult fold cannot retune
+the others. It is due when a member trained this round has a patience off the suggestion by more than
+`retune_threshold` (50 %), or is at its initial LR past its onset; it then applies to every member **whose
+current schedule is still at its first LR** (one schedule for the ensemble). Once a schedule has reduced the
+LR the pooled suggestion leaves it alone, and a different suggested `rtol` alone is no reason to retune.
+
+**The graph.** Before round 1's members start, one job builds the DeepH graph of `inputs_dir` (DeepH builds
+it on the CPU only: `device = "cpu"`, `only_save_graph`, through `train_command`) into
+`<inputs_dir>/graph/<dataset_name>.train-<graph_type>.<storage_type>.pt`; every member then reuses it
+instead of building it on its GPU node. Give it a CPU partition: `graph_worker` (default: the train
+worker) and `resources_graph` (default: the train resources). It is skipped when that graph exists and
+matches the manifest written next to it (`*.hamilflow.json`: the graph settings and the size and
+modification time of each structure's files). DeepH would train on an existing graph whatever the data is
+now, so `make()` refuses a graph built from other data (e.g. an AL cycle that added structures under the
+same `dataset_name`: give each cycle its own) and a graph without a manifest (`adopt_existing_graph=True`
+records the current data as its manifest, if you know it matches). `build_graph=False` leaves the graph
+to DeepH. `inputs_dir` must be absolute; the data may be reached through a symlink or copied elsewhere
+(`rsync -a`): only the settings and the files are compared. Give the graph job its own CPU resources with
+`graph_worker` (`make()` refuses a `graph_worker` without `resources_graph`). If the graph job fails, the
+members wait: fix the cause, then `jf job rerun <id>` (its output is in `CYCLE_DIR/graph_build/`). The
+graph is built in a private folder (`<inputs_dir>/graph/.build-<token>/`, its `dft` a symlink to the real
+one) and moved into place, the `.pt` last, only while the build still holds `<graph file>.lock`: a
+published graph is always complete and described by its own manifest, whatever overlaps. The lock (host,
+pid, a token, start time, touched every minute) only keeps two cycles from building the same graph twice: a
+lock left by a killed job (walltime, node failure) is taken over once it is 10 minutes old, or at once on
+the same node, so a rerun needs no cleanup, and the private folders of killed builds are deleted once that
+old. A publish killed before its manifest leaves a `*.hamilflow.pending` marker: the next graph job builds
+the graph again (it is never offered for adoption).
 
 **Convergence and floors.** Scales are relative to the cycle's first initial LR. A member is converged when
 its last `conv_stages` (2) completed reduced-LR stages each improved the best val by less than `conv_tol`
@@ -149,6 +180,7 @@ again) are dead branches: the analysis leaves them out and the reports say so ("
 ```
 CYCLE_DIR/
   dataset_split_J.json
+  graph_build/{build_graph.toml, build_graph.out, outputs/}     the graph job (round 1)
   train_J/train_rN.toml, train_J/outputs_rN/<timestamp>/{deepx.log, model/}
   supervisor/state.json                       the single source of truth (written atomically)
   supervisor/round_N/{report.txt, decision.json, proposal.toml, watchdog_J.log, alerts/, STOP_*}

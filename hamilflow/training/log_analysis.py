@@ -804,7 +804,7 @@ def analyze_training_logs(
         )
 
     # the pooled scan judges the members whose initial-LR segment is long enough (at least one, else
-    # segments_too_short); a short one (e.g. stopped early by another member's STOP_ROUND) would never
+    # segments_too_short); a short one (e.g. a member that started late, queued for a GPU) would never
     # reduce within its segment and, with an even count, push the median to "never"
     scanned = [m for m in members if not m.segment_too_short] or members
     onsets = [m.onset for m in members if m.onset is not None]

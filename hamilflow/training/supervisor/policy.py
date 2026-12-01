@@ -98,6 +98,9 @@ class SupervisorConfig:
     # suggestion moves in steps of 5 epochs and with the noise: small differences are not worth an
     # optimizer reset), while its current schedule is still at its first LR (policy._differs)
     retune_threshold: float = 0.5
+    # a pooled retune needs at least this fraction of the cycle's members past their noise-dominated onset:
+    # below it the suggestion rests on too few members (one difficult fold must not retune the ensemble)
+    retune_quorum: float = 0.5
     # overfitting: val/train above `overfit` x its first-stage value in the last `overfit_n_stages` stages
     # (a single stage can be inflated by a restart's transient); the running stage counts from
     # `overfit_min_epochs` epochs on
@@ -122,7 +125,7 @@ class SupervisorConfig:
     kill_grace: float = 30.0
     # a checkpoint modified less than this ago may be mid-write: not trusted, not interrupted
     checkpoint_settle_s: float = 5.0
-    # another member's STOP_ROUND before this run's first latest checkpoint: train on until it lands, at
+    # the user's STOP_ROUND before this run's first latest checkpoint: train on until it lands, at
     # most 2 x latest_interval epoch times, or this long while the epoch time is not known yet (graph
     # loading and JIT took ~6 min, an epoch ~200 s: 10 epochs plus that is about 40 min)
     round_stop_max_wait: float = 3600.0
@@ -151,6 +154,8 @@ class SupervisorConfig:
         for name in ("min_epochs_before_rules", "max_divergence_restarts", "max_crash_restarts"):
             if not (isinstance(getattr(self, name), int) and getattr(self, name) >= 0):
                 raise ValueError(f"{name} must be an integer >= 0, got {getattr(self, name)!r}")
+        if not 0 < self.retune_quorum <= 1:
+            raise ValueError(f"retune_quorum must be in (0, 1], got {self.retune_quorum!r}")
         if not 0 < self.lr_drop_on_divergence < 1:
             raise ValueError(f"lr_drop_on_divergence must be in (0, 1), got {self.lr_drop_on_divergence!r}")
         if self.min_scale is not None and not 0 < self.min_scale < 1:
@@ -324,6 +329,16 @@ def _left_initial_lr(curve) -> int | None:
     return int(below[0]) if len(below) else None
 
 
+PATIENCE_TOO_LARGE = "patience too large"
+PATIENCE_TOO_SMALL = "patience too small"
+
+
+def too_large(reason: str | None) -> bool:
+    """Whether a W3 reason (``LiveCheck.reason``, ``ExitInfo.live_reason``) is a patience too large: the
+    only W3 a member stops itself for (once); a patience too small only alerts."""
+    return bool(reason) and PATIENCE_TOO_LARGE in reason
+
+
 def _mistuned(member: MemberAnalysis, analysis: TrainingAnalysis, cfg: SupervisorConfig) -> str | None:
     """W3: patience too large (still at the initial LR well after the onset) or too small (first
     reduction while the loss was still clearly improving: no onset before it)."""
@@ -334,14 +349,14 @@ def _mistuned(member: MemberAnalysis, analysis: TrainingAnalysis, cfg: Superviso
     if left is not None:
         if analysis.segments_too_short or member.onset is not None:
             return None
-        return (f"patience too small: first reduction at epoch {int(curve.epoch[left])} while the loss was still "
+        return (f"{PATIENCE_TOO_SMALL}: first reduction at epoch {int(curve.epoch[left])} while the loss was still "
                 "clearly improving (no noise-dominated onset before it)")
     suggested = analysis.suggested
     if member.onset is None or suggested is None:
         return None
     limit = member.onset + cfg.retune_slack * suggested.patience * curve.epochs_per_check
     if curve.epoch[-1] > limit:
-        return (f"patience too large: still at the initial LR at epoch {int(curve.epoch[-1])}, past the onset "
+        return (f"{PATIENCE_TOO_LARGE}: still at the initial LR at epoch {int(curve.epoch[-1])}, past the onset "
                 f"{member.onset} + {cfg.retune_slack:g} x suggested patience {suggested.patience}")
     return None
 
@@ -405,9 +420,11 @@ class MemberAction:
     continue_from: dict | None = None
     fold_overrides: dict = field(default_factory=dict)
     overfitting: bool = False
-    # overrides of cfg.actions for this member's watchdog in the next round, e.g. {"retune": "off"}
-    # while its own W3 fires but the pooled analysis cannot act on it (no STOP_ROUND every round)
+    # overrides of cfg.actions for this member's watchdog in the next round: {"retune": "ask"} (alert only)
+    # once it has stopped itself for a patience too large, so it does not stop -> resume -> stop every round
     live_actions: dict = field(default_factory=dict)
+    # its watchdog stopped it for a patience too large, this round or earlier: kept in the history (state.json)
+    w3_stopped: bool = False
 
     @property
     def trains(self) -> bool:
@@ -660,7 +677,7 @@ def round_decision(
     ``exit_infos``: fold -> ``ExitInfo`` (or its dict) of the members trained this round; None for a job
     that never returned. A member not in it was not trained this round: its last action stands.
     ``history``: the previous rounds (module docstring). Rules, in order: crash, converged, overfit,
-    diverged, mistuned or suggestion differs, finished without converging, resume; then the policy gate
+    diverged, the pooled retune of the round (quorum: ``_pooled_retune``), finished without converging, resume; then the policy gate
     and the limits (``max_rounds``, restart caps, LR floor). ``shared_overrides``: the train overrides
     shared by all members, for the user's ``min_learning_rate_scale`` (``resolve_min_scale``)."""
     cfg = resolve_min_scale(cfg, shared_overrides)
@@ -679,6 +696,8 @@ def round_decision(
     analysis = analyze_training_logs([logs[j] for j in with_logs], **cfg.analysis_kwargs()) if with_logs else None
     members = dict(zip(with_logs, analysis.members, strict=True)) if analysis else {}
     last_round = round_ >= cfg.max_rounds
+    infos = {j: ExitInfo.from_dict(i) if isinstance(i, Mapping) else i for j, i in exit_infos.items()}
+    pooled = _pooled_retune(members, infos, analysis, cfg, n_members=len(logs))
 
     actions = {}
     for j, fold_logs in logs.items():
@@ -688,14 +707,17 @@ def round_decision(
             actions[j] = MemberAction(j, action, "earlier", "not trained this round", MemberStatus.RUNNING.value)
             if last:
                 actions[j].status, actions[j].overfitting = last["status"], last.get("overfitting", False)
+                actions[j].w3_stopped = _w3_stopped_before(history, j)
             continue
-        info = exit_infos[j]
-        info = ExitInfo.from_dict(info) if isinstance(info, Mapping) else info
-        action = _decide(j, info, members.get(j), analysis, fold_logs, cfg, history)
-        action.live_actions = _w3_suppression(action, fold_logs, cfg)
-        if action.live_actions:
-            action.reason += ("; its watchdog will not stop the round again for a patience too large or too small "
-                              "(the pooled suggestion cannot act on it)")
+        info = infos[j]
+        action = _decide(j, info, members.get(j), analysis, fold_logs, cfg, history, pooled)
+        action.w3_stopped = _w3_stopped_before(history, j) or (
+            info is not None and info.reason == "live_rule" and info.live_status == MemberStatus.MISTUNED
+            and too_large(info.live_reason))
+        if action.trains and action.w3_stopped and cfg.actions["retune"] == "auto":
+            action.live_actions = {"retune": "ask"}
+            action.reason += ("; it stopped itself once for a patience too large: from now on its watchdog only "
+                              "alerts on it")
         if last_round and action.trains:
             action = MemberAction(j, "give_up", "max_rounds", f"max_rounds ({cfg.max_rounds}) reached; would have "
                                   f"been {action.action}: {action.reason}", action.status, None,
@@ -733,18 +755,52 @@ def _pin_checkpoint(action: MemberAction, info: ExitInfo | None) -> None:
                       " on disk is not trusted)")
 
 
-def _w3_suppression(action: MemberAction, logs, cfg: SupervisorConfig) -> dict:
-    """``{"retune": "off"}`` for a member that trains again without a retune while its own W3 (what its
-    watchdog judges: this member alone) still fires: the pooled analysis could not act on it, so the
-    watchdog must not stop the round for it again. Recomputed every round, so it ends with the retune,
-    or when W3 no longer fires (e.g. the member left its initial LR after the onset)."""
-    if not action.trains or action.action == "retune" or not logs or cfg.actions["retune"] != "auto":
-        return {}  # only "auto" stops the round on W3; "ask" just alerts once per run
-    solo = analyze_training_logs([logs], **cfg.analysis_kwargs())
-    return {"retune": "off"} if _mistuned(solo.members[0], solo, cfg) else {}
+def _w3_stopped_before(history: Mapping, fold: int) -> bool:
+    """The member's watchdog stopped it for a patience too large in an earlier round (``w3_stopped``). A history
+    written before that key does not count: its ``{"retune": "off"}`` marked a W3 of either kind (too small
+    included) that had stopped the round, not a self-stop, so such a member may stop itself once more."""
+    return any((m := r["members"].get(str(fold))) and m.get("w3_stopped") for r in history.get("rounds", []))
 
 
-def _decide(j, info: ExitInfo | None, member: MemberAnalysis | None, analysis, logs, cfg, history) -> MemberAction:
+def _quorum(members: Mapping[int, MemberAnalysis], n_members: int, cfg: SupervisorConfig) -> tuple[bool, str]:
+    """Whether at least ``retune_quorum`` of the cycle's ``n_members`` members (with or without logs, done or
+    not) are past their noise-dominated onset, and how many are."""
+    n_onset = sum(1 for m in members.values() if m.onset is not None)
+    ok = n_members > 0 and n_onset >= cfg.retune_quorum * n_members - 1e-9
+    return ok, f"{n_onset}/{n_members} members past the onset (quorum {cfg.retune_quorum:g})"
+
+
+def _pooled_retune(members: Mapping[int, MemberAnalysis], infos: Mapping[int, ExitInfo | None],
+                   analysis: TrainingAnalysis | None, cfg: SupervisorConfig, n_members: int) -> dict:
+    """The round's pooled retune decision, the same for every member: ``{"due": reason | None, "why_not":
+    ...}``. Due when the pool has a suggestion, a quorum of members is past the onset, and the shared
+    schedule is off: a member trained this round is at its first LR with a patience far from the suggestion
+    (``_differs``), or is at its initial LR well past its onset (patience too large, judged on the pool or
+    by its watchdog). A patience too small is no reason: the LR already dropped."""
+    if analysis is None or analysis.suggested is None or analysis.segments_too_short:
+        return {"due": None, "why_not": "no pooled suggestion"}
+    ok, count = _quorum(members, n_members, cfg)
+    if not ok:
+        return {"due": None, "why_not": f"no quorum: {count}"}
+    for j in sorted(infos):
+        member = members.get(j)
+        if member is None:
+            continue
+        info = infos[j]
+        reason = _differs(member, analysis, cfg)
+        if reason is None:
+            own = _mistuned(member, analysis, cfg)
+            if too_large(own):
+                reason = own
+            elif info is not None and info.live_status == MemberStatus.MISTUNED and too_large(info.live_reason):
+                reason = f"watchdog: {info.live_reason}"
+        if reason is not None:
+            return {"due": f"member {j}: {reason} ({count})", "why_not": None}
+    return {"due": None, "why_not": "the shared schedule is not off"}
+
+
+def _decide(j, info: ExitInfo | None, member: MemberAnalysis | None, analysis, logs, cfg, history,
+            pooled: Mapping | None = None) -> MemberAction:
     run_dir = str(Path(logs[-1]).parent) if logs else None
     if info is not None and info.run_dir is not None:
         run_dir = info.run_dir
@@ -788,7 +844,7 @@ def _decide(j, info: ExitInfo | None, member: MemberAnalysis | None, analysis, l
                    else MemberStatus.RUNNING.value)
     plain.overfitting = overfitting
     if not info.last_checkpoint_epoch and (member is None or cfg.resume_from == "latest"):
-        # stopped (another member's STOP_ROUND, the walltime) before this run saved a latest checkpoint:
+        # stopped (the user's STOP_ROUND, the walltime) before this run saved a latest checkpoint:
         # start it again as it was started, which is no crash
         previous = _last_training_record(history, j)
         plain.continue_from = copy.deepcopy(previous["continue_from"])
@@ -823,18 +879,20 @@ def _decide(j, info: ExitInfo | None, member: MemberAnalysis | None, analysis, l
             f"{reason}; restart {n + 1}/{cfg.max_divergence_restarts} from best at LR {lr:.3g}", status.value,
             "divergence", continue_from={"previous_output_dir": run_dir, "load_model_type": "best"},
             fold_overrides=_scheduler_overrides(member.curve, lr, min_scale, new_optimizer=True)))
-    # 5. mistuned, or the pooled suggestion differs
+    # 5. the pooled retune of the round (``_pooled_retune``): for every member still at its schedule's first LR
     if member is not None:
-        differs = _differs(member, analysis, cfg)
+        pooled = pooled if pooled is not None else {"due": None, "why_not": "no pooled decision"}
+        own_too_large = too_large(reason if status == MemberStatus.MISTUNED else None) or (
+            info.live_status == MemberStatus.MISTUNED and too_large(info.live_reason))
         mistuned = status == MemberStatus.MISTUNED or info.live_status == MemberStatus.MISTUNED
-        if (mistuned or differs) and analysis.suggested is not None and not analysis.segments_too_short:
+        if pooled["due"] is not None and not _reduced_since_restart(member.curve):
             s = analysis.suggested
             if status == MemberStatus.MISTUNED:
                 why = reason
-            elif mistuned:
+            elif info.live_status == MemberStatus.MISTUNED:
                 why = f"watchdog: {info.live_reason or 'mistuned'}"
             else:
-                why = differs
+                why = _differs(member, analysis, cfg) or f"pooled retune, {pooled['due']}"
             curve = member.curve
             same = (s.patience == curve.patience and s.cooldown == curve.cooldown and math.isclose(s.rtol, curve.rtol))
             if same:  # nothing to change: a retune would only reset the optimizer
@@ -844,12 +902,16 @@ def _decide(j, info: ExitInfo | None, member: MemberAnalysis | None, analysis, l
             if carried is not None:
                 lr, min_scale = carried
                 return gated(MemberAction(
-                    j, "retune", "mistuned" if mistuned else "retune",
+                    j, "retune", "mistuned" if own_too_large else "retune",
                     f"{why}; retune to patience {s.patience}, cooldown {s.cooldown}, rtol {s.rtol} from best at LR "
                     f"{lr:.3g}", MemberStatus.MISTUNED.value, "retune",
                     continue_from={"previous_output_dir": run_dir, "load_model_type": "best"},
                     fold_overrides=_scheduler_overrides(member.curve, lr, min_scale, s.patience, s.cooldown,
                                                         s.rtol, new_optimizer=True)))
+        elif mistuned:  # its own W3, but the pool does not retune: it resumes with the shared settings
+            why = reason if status == MemberStatus.MISTUNED else f"watchdog: {info.live_reason or 'mistuned'}"
+            note = pooled["why_not"] or "its schedule already reduced the LR"
+            plain.reason += f" ({why}; no pooled retune: {note})"
     # 6. finished (min scale or max_epoch), or at the LR floor, without converging
     at_floor = member is not None and member.curve.scale[-1] <= cfg.min_scale * (1 + 1e-9)
     if info.reason == "finished" or at_floor:

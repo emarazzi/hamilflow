@@ -25,7 +25,8 @@ FAKE = Path(__file__).with_name("fake_deeph_train.py")
 NAMES = [f"family{f}-{v:03d}" for f in range(4) for v in range(3)]
 BASE = {"data": {"inputs_dir": "/inputs", "outputs_dir": "./outputs"},
         "process": {"train": {"scheduler": {"min_learning_rate_scale": 1e-7, "patience": 120, "cooldown": 50}}}}
-WORKERS = {"train_worker": "gpu", "supervise_worker": "login", "resources_train": {"gres": "gpu:2"}, "project": "p"}
+WORKERS = {"train_worker": "gpu", "supervise_worker": "login", "resources_train": {"gres": "gpu:2"}, "project": "p",
+           "build_graph": False}
 
 
 @pytest.fixture

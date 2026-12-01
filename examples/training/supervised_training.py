@@ -48,7 +48,8 @@ OVERRIDES = {
     "data": {
         "inputs_dir": "/path/to/your/training/inputs",
         "outputs_dir": "./outputs",  # each round writes ./outputs_r{n}
-        "graph": {"dataset_name": "your_dataset", "graph_type": "HS", "storage_type": "disk",
+        # one dataset_name per AL cycle: the graph cached under inputs_dir/graph/ belongs to this data only
+        "graph": {"dataset_name": "your_dataset_cycle2", "graph_type": "HS", "storage_type": "disk",
                   "common_orbital_types": "s2p2d2f1"},
     },
     "model": {
@@ -110,6 +111,15 @@ RESOURCES_TRAIN = {"nodes": 1, "ntasks": 1, "cpus_per_task": 32, "mem": "64G", "
                    "partition": "your_gpu_partition", "time": "2-00:00:00", "account": SLURM_ACCOUNT}
 # The supervise job parses logs and writes small files (seconds): the local-shell worker needs no resources.
 RESOURCES_SUPERVISE = None
+# The DeepH graph of inputs_dir: before round 1's members, one job builds it (DeepH builds the graph on the CPU
+# only) and every member reuses it, instead of each member building it on its GPU node. Skipped when
+# inputs_dir/graph/ already holds the graph of this data. A graph of other data (an AL cycle that added
+# structures under the same dataset_name) is refused: give every cycle its own dataset_name. BUILD_GRAPH = False
+# leaves the graph to DeepH, as before.
+BUILD_GRAPH = True
+GRAPH_WORKER = "your_cpu_worker"  # a SLURM worker for a CPU partition; None: the GPU worker
+RESOURCES_GRAPH = {"nodes": 1, "ntasks": 1, "cpus_per_task": 32, "mem": "64G", "partition": "your_cpu_partition",
+                   "time": "04:00:00", "account": SLURM_ACCOUNT}
 EXEC_CONFIG = {"pre_run": PRE_RUN}
 # -----------------------------------------------------------------------------
 
@@ -122,6 +132,8 @@ def build_flow():
         train_worker=GPU_WORKER, supervise_worker=LIGHT_WORKER,
         exec_config_train=EXEC_CONFIG, exec_config_supervise=EXEC_CONFIG,
         project=JOBFLOW_PROJECT,
+        build_graph=BUILD_GRAPH, graph_worker=GRAPH_WORKER, resources_graph=RESOURCES_GRAPH,
+        exec_config_graph=EXEC_CONFIG,
     )
     # members of a supervised cycle end in different rounds: warm_start_from reads each one's final run
     continue_from = None if PREVIOUS_CYCLE_DIR is None else warm_start_from(PREVIOUS_CYCLE_DIR)
