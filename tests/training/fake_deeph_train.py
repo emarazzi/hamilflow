@@ -14,8 +14,10 @@ spec (JSON) sets the losses, the scale, the pace and the signal handling. Standa
 the cleaned environment of the trainer.
 
 A graph-only run (``data.graph.only_save_graph``) writes ``<inputs_dir>/graph/<dataset_name>.train-<graph_type>.
-<storage_type>.pt`` (the name deeph-train 1.0.6 uses) and exits 0, counting its builds in ``<that file>.builds``;
-``graph_fails`` in the spec makes it exit 1 without writing it.
+<storage_type>.pt`` (the name deeph-train 1.0.6 uses), prints deeph-train's "the graph is saved at" line and
+exits 1, as deeph-train 1.0.6 does after a successful graph-only run (cluster, 2026-12-03); ``graph_exit`` sets
+the exit code. It counts its builds in ``<that file>.builds``. ``graph_fails`` makes it exit 1 without writing
+the graph; ``graph_crash_after_write`` writes it, then exits 1 without the "saved" line.
 """
 import datetime
 import json
@@ -111,8 +113,12 @@ def main(toml_path: str, spec_path: str) -> int:
         real_graph.mkdir(parents=True, exist_ok=True)
         count = real_graph / f"{name}.pt.builds"
         count.write_text(str(int(count.read_text()) + 1 if count.exists() else 1))
-        print(f"[done] This is an only-save-graph task, the graph is saved at `{path}`", flush=True)
-        return 0
+        if spec.get("graph_crash_after_write"):
+            print("Traceback (most recent call last): fake crash after writing the graph", flush=True)
+            return 1
+        print(f"[done] This is an only-save-graph task, the graph is saved at `{path}`, and the program will exit.",
+              flush=True)
+        return spec.get("graph_exit", 1)
     # per fold and round: "by_run": {"train_1/outputs_r2": {...}} overrides the spec for that run
     run_key = f"{Path.cwd().name}/{Path(config['data']['outputs_dir']).name}"
     spec = {**spec, **spec.get("by_run", {}).get(run_key, {})}

@@ -174,6 +174,52 @@ def test_build_graph_raises_when_the_trainer_writes_no_graph(tmp_path):
     assert not g.manifest_path(g.graph_file(ov)).exists() and not g._lock_path(g.graph_file(ov)).exists()
 
 
+def test_build_graph_accepts_exit_0_too(tmp_path):
+    ov = overrides(make_inputs(tmp_path / "in"))
+    out = g.build_graph(fake_cfg(tmp_path, {"graph_exit": 0}).train_command, ov, tmp_path / "work")
+    assert out["built"] is True and g.check_graph(ov)[0] == "ok"
+
+
+@pytest.mark.parametrize("spec", [{"graph_crash_after_write": True}, {"graph_exit": 2}])
+def test_build_graph_raises_on_a_failure_after_the_graph_is_written(tmp_path, spec):
+    """Exit 1 without deeph-train's "graph is saved" line, or another code: the file may be incomplete."""
+    ov = overrides(make_inputs(tmp_path / "in"))
+    with pytest.raises(RuntimeError, match=r"exited with [12] and wrote"):
+        g.build_graph(fake_cfg(tmp_path, spec).train_command, ov, tmp_path / "work")
+    path = g.graph_file(ov)
+    assert not path.exists() and not g.manifest_path(path).exists()
+
+
+def test_build_graph_ignores_a_saved_line_of_an_earlier_attempt(tmp_path):
+    """build_graph.out is appended to: the "saved" line of an earlier run must not vouch for this one."""
+    ov = overrides(make_inputs(tmp_path / "in"))
+    work = tmp_path / "work"
+    work.mkdir()
+    path = g.graph_file(ov)
+    # an earlier attempt's line, naming any build folder (the tokens differ): never this build's file
+    (work / "build_graph.out").write_text(
+        f"[done] This is an only-save-graph task, the graph is saved at `{path}`, and the program will exit.\n")
+    with pytest.raises(RuntimeError, match="exited with 1 and wrote"):
+        g.build_graph(fake_cfg(tmp_path, {"graph_crash_after_write": True}).train_command, ov, work)
+
+
+@pytest.mark.parametrize("returncode, line, ok", [
+    (1, "[done] This is an only-save-graph task, the graph is saved at `{b}`, and the program will exit.", True),
+    (1, ("[done] This is an only-save-graph task, the graph is saved at `{b}` and `('{b}.part1-of-1.db',)`, "
+         "and the program will exit."), True),  # disk mode, as logged by deeph-train 1.0.6
+    (1, "[done] This is an only-save-graph task, the graph is saved at `{b}.other`, and ...", False),
+    (1, "Traceback (most recent call last):", False),
+    (0, "", True),
+    (2, "[done] This is an only-save-graph task, the graph is saved at `{b}`", False),
+])
+def test_build_succeeded(tmp_path, returncode, line, ok):
+    built = tmp_path / "set1.train-HS.memory.pt"
+    built.write_text("graph")
+    assert g._build_succeeded(returncode, "noise\n" + line.format(b=built) + "\n", built) is ok
+    built.unlink()
+    assert g._build_succeeded(returncode, line.format(b=built), built) is False  # no file, never a success
+
+
 def test_build_graph_refuses_a_graph_of_other_data(tmp_path):
     inputs = make_inputs(tmp_path / "in")
     ov = overrides(inputs)

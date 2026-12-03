@@ -423,6 +423,20 @@ def _graph_lock(graph_path: Path, wait_s: float | None, poll_s: float, stale_s: 
 
 _BUILD_PREFIX = ".build-"
 _OWNER = ".owner"
+# deeph-train 1.0.6 ends a graph-only run with this line and then exits with code 1, not 0 (checked on the
+# cluster, 2026-12-03, memory and disk mode): together with the graph file it marks a successful build.
+_GRAPH_SAVED = "This is an only-save-graph task, the graph is saved at"
+
+
+def _build_succeeded(returncode: int, output: str, built: Path) -> bool:
+    """A graph-only run succeeded: exit 0, or exit 1 after deeph-train's own "graph is saved at `<built>`" line
+    (its normal end). The line must name this build's file, so a line of an earlier run in the same log, or
+    a crash after the message, is not taken for success: ``built`` must exist in either case."""
+    if not built.exists():
+        return False
+    if returncode == 0:
+        return True
+    return returncode == 1 and any(_GRAPH_SAVED in line and f"`{built}`" in line for line in output.splitlines())
 
 
 def _remove(path: Path) -> None:
@@ -529,6 +543,7 @@ def build_graph(train_command, overrides: Mapping, work_dir, *, env: Mapping[str
             out_path = work_dir / "build_graph.out"
             logger.info(f"graph: building {path} ({len(manifest['structures'])} structures) in {tmp}: {command}")
             run_env = {**clean_env(env), "JAX_PLATFORMS": "cpu"}
+            start = out_path.stat().st_size if out_path.exists() else 0  # earlier attempts' lines come before
             with open(out_path, "ab") as out:
                 handle.proc = subprocess.Popen(command, cwd=work_dir, env=run_env, stdout=out,
                                                stderr=subprocess.STDOUT, start_new_session=True)
@@ -540,8 +555,11 @@ def build_graph(train_command, overrides: Mapping, work_dir, *, env: Mapping[str
             if not handle.owned():
                 raise RuntimeError(f"the lock {handle.lock} was taken over while this job built the graph (its "
                                    "heartbeat stalled): its build is discarded, the new holder publishes its own")
-            if returncode != 0 or not built.exists():
-                tail = out_path.read_text(errors="replace").splitlines()[-20:]
+            with open(out_path, "rb") as log:
+                log.seek(start)
+                output = log.read().decode(errors="replace")
+            if not _build_succeeded(returncode, output, built):
+                tail = output.splitlines()[-20:]
                 raise RuntimeError(f"the graph build exited with {returncode} and "
                                    f"{'wrote' if built.exists() else 'did not write'} {built}; last lines of "
                                    f"{out_path}:\n" + "\n".join(tail))
