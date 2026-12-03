@@ -12,6 +12,12 @@ epoch, ``best`` on each val improvement, and the epoch's log line only after its
 exits with code 1 after ``sigint_exit_s`` (real: ~4 s), optionally leaving a checkpoint tmp dir behind. The
 spec (JSON) sets the losses, the scale, the pace and the signal handling. Standard library only: it runs with
 the cleaned environment of the trainer.
+
+A graph-only run (``data.graph.only_save_graph``) writes ``<inputs_dir>/graph/<dataset_name>.train-<graph_type>.
+<storage_type>.pt`` (the name deeph-train 1.0.6 uses), prints deeph-train's "the graph is saved at" line and
+exits 1, as deeph-train 1.0.6 does after a successful graph-only run (cluster, 2026-12-03); ``graph_exit`` sets
+the exit code. It counts its builds in ``<that file>.builds``. ``graph_fails`` makes it exit 1 without writing
+the graph; ``graph_crash_after_write`` writes it, then exits 1 without the "saved" line.
 """
 import datetime
 import json
@@ -82,6 +88,37 @@ def main(toml_path: str, spec_path: str) -> int:
               f"AttributeError: 'ContinuedConfig' object has no attribute 'previous_output_dir' (missing {missing})",
               flush=True)
         return 1
+    graph = config["data"].get("graph", {})
+    if graph.get("only_save_graph"):  # a graph-only run: write the cache file and exit, as deeph-train
+        print(f"JAX_PLATFORMS={os.environ.get('JAX_PLATFORMS')} device={config['system']['device']} "
+              f"float_type={config['system']['float_type']}", flush=True)
+        if spec.get("graph_fails"):
+            print("Traceback (most recent call last): fake graph build failure", flush=True)
+            return 1
+        inputs = Path(config["data"]["inputs_dir"])
+        name = f"{graph['dataset_name']}.train-{graph['graph_type']}.{graph['storage_type']}"
+        path = inputs / "graph" / f"{name}.pt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if graph["storage_type"] == "disk":  # the parts first, as a slow build would
+            (path.parent / f"{name}.part1-of-1.db").mkdir(exist_ok=True)
+            (path.parent / f"{name}.part1-of-1.db" / "rows").write_text(f"rows from {inputs}\n")
+            (path.parent / f"{name}.part1-of-1.info.pt").write_text(f"info from {inputs}\n")
+        with open(path, "w") as f:  # written slowly: a reader of the file meanwhile sees it partial
+            f.write("fake graph, partial\n")
+            f.flush()
+            time.sleep(spec.get("graph_s", 0.0))
+            f.write(f"fake graph from {inputs}\n")
+        # how many times it was built, next to the real data's graph (inputs/dft may be a symlink to it)
+        real_graph = (inputs / "dft").resolve().parent / "graph"
+        real_graph.mkdir(parents=True, exist_ok=True)
+        count = real_graph / f"{name}.pt.builds"
+        count.write_text(str(int(count.read_text()) + 1 if count.exists() else 1))
+        if spec.get("graph_crash_after_write"):
+            print("Traceback (most recent call last): fake crash after writing the graph", flush=True)
+            return 1
+        print(f"[done] This is an only-save-graph task, the graph is saved at `{path}`, and the program will exit.",
+              flush=True)
+        return spec.get("graph_exit", 1)
     # per fold and round: "by_run": {"train_1/outputs_r2": {...}} overrides the spec for that run
     run_key = f"{Path.cwd().name}/{Path(config['data']['outputs_dir']).name}"
     spec = {**spec, **spec.get("by_run", {}).get(run_key, {})}

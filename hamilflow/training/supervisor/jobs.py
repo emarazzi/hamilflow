@@ -3,6 +3,7 @@ worker, one light supervise job per round, and the Maker that builds round 1.
 
 Flow of a cycle, submitted once::
 
+    round 1:  build_graph (CPU, only while the graph is missing)  ->  every train job of round 1
     round n:  train_member_{j}_r{n} (k jobs, GPU)  ->  supervise_round_r{n} (light worker)
               supervise: round_decision -> finished | awaiting approval | Response(replace=round n+1)
 
@@ -24,6 +25,7 @@ import json
 import logging
 import os
 import tempfile
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -36,6 +38,17 @@ from ..._logging import job_logging
 from ..ensemble import deep_merge, fold_dir, train_toml_name, write_ensemble_train_tomls
 from ..log_analysis import format_report, read_training_curve
 from ..write_train_infer_toml import ProcessTrainConfig
+from .graph import (
+    build_graph,
+    check_graph,
+    clean_stale_builds,
+    dataset_manifest,
+    graph_file,
+    graph_ready,
+    lock_holder,
+    refusal,
+    write_manifest,
+)
 from .policy import ExitInfo, RoundDecision, SupervisorConfig, append_history, new_history, round_decision
 from .watchdog import last_checkpoint_epoch, run_supervised
 
@@ -43,6 +56,8 @@ logger = logging.getLogger(__name__)
 
 TRAIN_NAME = "train_member"
 SUPERVISE_NAME = "supervise_round"
+GRAPH_NAME = "build_graph"
+GRAPH_BUILD_DIR = "graph_build"  # in the cycle dir: the graph job's TOML, output and DeepH log
 STATE_VERSION = 1
 _ACTIONS = ("done", "resume", "retune", "restart_lower_lr", "give_up")
 
@@ -180,10 +195,23 @@ def _light_process():
 
 
 @job
+def build_graph_job(cycle_dir: str, cfg: dict, overrides: dict) -> dict:
+    """Build the DeepH graph of the cycle's training data before round 1's members (graph worker, CPU only),
+    in ``cycle_dir/graph_build/``: ``graph.build_graph``. Raises when the build fails, or when an existing
+    graph does not match the data: the members, which depend on this job, then do not start."""
+    with job_logging():
+        config = SupervisorConfig.from_dict(cfg)
+        return build_graph(config.train_command, overrides, Path(cycle_dir).resolve() / GRAPH_BUILD_DIR)
+
+
+@job
 def train_member_job(cycle_dir: str, fold: int, round_: int, cfg: dict, member_logs_before: list[str],
-                     shared_overrides: dict, live_actions: dict) -> dict:
+                     shared_overrides: dict, live_actions: dict, graph: dict | None = None) -> dict:
     """Run and supervise fold ``fold``'s ``train_r{round}.toml`` (GPU worker). Returns ``ExitInfo.to_dict()``;
-    never raises for trainer failures (``run_supervised``). The end time comes from SLURM (``SLURM_JOB_END_TIME``)."""
+    never raises for trainer failures (``run_supervised``). The end time comes from SLURM (``SLURM_JOB_END_TIME``).
+    ``graph``: the output of round 1's ``build_graph_job``, only to wait for it (unused). The signature keeps
+    every argument of earlier versions: jobs already stored in a jobflow-remote DB must still run."""
+    _ = graph
     with job_logging():
         fold_path = fold_dir(Path(cycle_dir).resolve(), fold)
         info = run_supervised(
@@ -203,14 +231,24 @@ def _manager_config(run_config: Mapping | None) -> dict:
 def round_flow(cycle_dir, round_: int, state: Mapping, folds: Sequence[int],
                live_actions: Mapping[int, Mapping] | None = None) -> Flow:
     """The jobs of round ``round_``: one train job per fold of ``folds`` and the supervise job, with the
-    run configs of state.json. Its TOMLs must be written already."""
+    run configs of state.json. Its TOMLs must be written already. Round 1 of a cycle that builds its graph
+    (``state["graph"]["build"]``) also gets ``build_graph_job`` first, while the graph file or its manifest is missing: every
+    train job waits for it (a resubmitted round 1 whose graph got built meanwhile does not)."""
     cycle_dir = str(Path(cycle_dir).resolve())
     live_actions = live_actions or {}
+    graph = state.get("graph") or {}
+    graph_job = None
+    if round_ == 1 and graph.get("build") and not graph_ready(graph["file"]):
+        graph_job = build_graph_job(cycle_dir=cycle_dir, cfg=state["cfg"], overrides=graph["overrides"])
+        graph_job.name = GRAPH_NAME
+        graph_job.config.manager_config = _manager_config(state["run_config"].get("graph"))
     train_jobs = {}
     for j in folds:
+        wait = {} if graph_job is None else {"graph": graph_job.output}
         train = train_member_job(cycle_dir=cycle_dir, fold=j, round_=round_, cfg=state["cfg"],
                                  member_logs_before=list(state["members"][str(j)]["logs"]),
-                                 shared_overrides=state["base_overrides"], live_actions=dict(live_actions.get(j, {})))
+                                 shared_overrides=state["base_overrides"], live_actions=dict(live_actions.get(j, {})),
+                                 **wait)
         train.name = f"{TRAIN_NAME}_{j}_r{round_}"
         train.config.manager_config = _manager_config(state["run_config"].get("train"))
         train_jobs[j] = train
@@ -220,7 +258,8 @@ def round_flow(cycle_dir, round_: int, state: Mapping, folds: Sequence[int],
     supervise.config.on_missing_references = OnMissing.NONE
     supervise.config.pass_manager_config = False
     supervise.config.manager_config = _manager_config(state["run_config"].get("supervise"))
-    return Flow([*train_jobs.values(), supervise], output=supervise.output, name=f"{state['name']}_r{round_}")
+    first = [] if graph_job is None else [graph_job]
+    return Flow([*first, *train_jobs.values(), supervise], output=supervise.output, name=f"{state['name']}_r{round_}")
 
 
 def _forget_round(state: dict, round_: int) -> bool:
@@ -400,6 +439,14 @@ class TrainingSupervisorMaker:
     into every round. ``*_train`` / ``*_supervise``: worker, resources (dict, JSON) and exec_config (a
     name or dict) of the GPU train jobs and of the light supervise jobs, kept in state.json for every
     later round (and for the approval CLI, with ``project``).
+
+    The graph (``graph`` module): with ``build_graph`` (default), round 1 starts with one ``build_graph_job``
+    when ``<inputs_dir>/graph/`` has no graph of the training data yet, and every member waits for it; it runs
+    ``cfg.train_command`` as a graph-only CPU run. ``*_graph``: its worker (default: the train worker),
+    resources (default: the train ones, GPU included: give it a CPU partition, cpus, mem and time) and
+    exec_config (default: the train one). An existing graph must match the manifest it was built with, or
+    ``make()`` refuses the cycle (one ``dataset_name`` per AL cycle); a graph without a manifest (built by
+    hand) is refused too unless ``adopt_existing_graph``, which records the current data as its manifest.
     """
 
     cfg: SupervisorConfig
@@ -413,6 +460,45 @@ class TrainingSupervisorMaker:
     exec_config_supervise: str | dict | None = None
     project: str | None = None
     name: str = "train_supervisor"
+    build_graph: bool = True
+    adopt_existing_graph: bool = False
+    graph_worker: str | None = None
+    resources_graph: dict | None = None
+    exec_config_graph: str | dict | None = None
+
+    def _graph_state(self) -> dict:
+        """``state["graph"]``: whether round 1 builds the graph, where it goes and from which overrides.
+        Refuses a graph that does not match the data (or has no manifest, unless adopted)."""
+        if not self.build_graph:
+            return {"build": False}
+        overrides = deep_merge(self.train_overrides, self.cfg.shared_overrides())
+        path = graph_file(overrides)  # raises for a relative inputs_dir
+        clean_stale_builds(path.parent)  # private folders of killed builds (old, no live lock): never needed again
+        holder = lock_holder(Path(f"{path}.lock"))
+        status, message = check_graph(overrides)
+        build = status in ("missing", "building", "interrupted")
+        if build:
+            # building: the job waits for the lock, then finds the graph ok; interrupted: it deletes the leftover
+            # of the killed build and builds again
+            dataset_manifest(overrides)  # raises now, at submission, if there is no data to build from
+            if self.graph_worker is not None and self.resources_graph is None:
+                raise ValueError(f"graph_worker {self.graph_worker!r} is set without resources_graph: give the graph "
+                                 "job its CPU resources (the train ones would ask a CPU worker for GPUs)")
+            if self.resources_graph is None:
+                warnings.warn("resources_graph not set: the graph job runs on the train worker with the train jobs' "
+                              "resources (GPU included), although DeepH builds the graph on the CPU only", stacklevel=3)
+            if holder is not None:
+                what = "stale: the graph job takes it over" if holder["stale"] else "alive: the graph job waits for it"
+                warnings.warn(f"{path}.lock exists ({holder['text']}; {what}); {message}", stacklevel=3)
+        elif status == "no_manifest" and self.adopt_existing_graph and holder is None:
+            write_manifest(path, dataset_manifest(overrides))
+            status, message = "ok", f"{path} adopted: its manifest records the current data"
+        elif status != "ok":
+            if holder is not None:  # a stale lock: a killed build may have left this graph, adopting it is unsafe
+                message += f" (a stale lock {path}.lock exists: {holder['text']})"
+            raise ValueError(refusal(status, message, offer_adopt=holder is None))
+        logger.info(f"graph: {message}" + ("; round 1's graph job builds it or waits for it" if build else ""))
+        return {"build": build, "file": str(path), "overrides": copy.deepcopy(overrides)}
 
     def make(self, cycle_dir, previous_cycle_dir=None, previous_round: int | None = None,
              continue_from=None) -> Flow:
@@ -429,10 +515,12 @@ class TrainingSupervisorMaker:
                 "run GPU training on the login node")
         if state_path(cycle_dir).exists():
             raise FileExistsError(f"{state_path(cycle_dir)} exists: this cycle is already supervised")
-        resources = {"resources_train": self.resources_train, "resources_supervise": self.resources_supervise}
+        resources = {"resources_train": self.resources_train, "resources_supervise": self.resources_supervise,
+                     "resources_graph": self.resources_graph}
         for what, value in resources.items():
             if value is not None and not isinstance(value, Mapping):
                 raise TypeError(f"{what} must be a dict (it is kept in state.json), got {type(value).__name__}")
+        graph = self._graph_state()  # before any file is written: a refused graph leaves nothing behind
         paths = write_ensemble_train_tomls(
             deep_merge(self.train_overrides, self.cfg.shared_overrides()), cycle_dir, self.k, round=1,
             previous_cycle_dir=previous_cycle_dir, previous_round=previous_round, continue_from=continue_from,
@@ -450,7 +538,12 @@ class TrainingSupervisorMaker:
                           "exec_config": self.exec_config_train},
                 "supervise": {"worker": self.supervise_worker, "resources": self.resources_supervise,
                               "exec_config": self.exec_config_supervise},
+                "graph": {"worker": self.graph_worker or self.train_worker,
+                          "resources": self.resources_train if self.resources_graph is None else self.resources_graph,
+                          "exec_config": self.exec_config_train if self.exec_config_graph is None
+                          else self.exec_config_graph},
             },
+            "graph": graph,
             "project": self.project,
             "status": "running",
             "round": 1,

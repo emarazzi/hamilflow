@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .policy import ExitInfo, LiveCheck, MemberStatus, SupervisorConfig, live_check, resolve_min_scale
+from .policy import ExitInfo, LiveCheck, MemberStatus, SupervisorConfig, live_check, resolve_min_scale, too_large
 
 _RUN_NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
 _EPOCH_NUMBER_RE = re.compile(r"Epoch (\d+) \| Time ([\d.]+) s")
@@ -326,7 +326,7 @@ def _write_alert(round_dir: Path, fold: int, check: LiveCheck, journal) -> None:
     (alerts / f"member_{fold}.txt").write_text(
         f"status: {check.status.value}\nreason: {check.reason}\n"
         f"written: {datetime.datetime.now().isoformat(timespec='seconds')}\n"
-        f"The policy for this is 'ask': training goes on. Touch {round_dir / f'STOP_{fold}'} (this member) or "
+        f"Training goes on (policy 'ask', or a rule that only alerts). Touch {round_dir / f'STOP_{fold}'} (this member) or "
         f"{round_dir / 'STOP_ROUND'} (all members) to stop; the supervise step then decides.\n"
     )
     journal(f"alert: {check.status.value}: {check.reason}")
@@ -355,13 +355,15 @@ def run_supervised(
     ``STOP_ROUND`` / ``STOP_{fold}``, the alerts and ``watchdog_{fold}.log``. ``end_time``: "auto" (looked up by
     ``job_end_time``), or a time stamp, or None (no walltime limit). ``live_actions``: this
     member's overrides of ``cfg.actions`` for the live rules only (``MemberAction.live_actions``, e.g.
-    ``{"retune": "off"}`` when the pool cannot act on this member's W3). ``now``, ``sleep``, ``env``:
-    injectable for tests.
+    ``{"retune": "ask"}``: alert only, once this member stopped itself for a patience too large). ``now``,
+    ``sleep``, ``env``: injectable for tests.
 
-    ``STOP_{fold}`` stops at once. ``STOP_ROUND`` written by another member or the user stops at once
-    if this run has a trusted ``latest`` checkpoint; otherwise it waits for the first one, at most
-    ``2 x latest_interval`` epoch times (``round_stop_max_wait`` before the first epoch), so the
-    member is not sent back to its round's start. The walltime and hard stops come first.
+    The live rules stop this member only, never the round: no watchdog writes ``STOP_ROUND``. W3 stops it
+    (``retune`` auto) for a patience too large only; a patience too small alerts. ``STOP_{fold}`` stops at
+    once. The user's ``STOP_ROUND`` stops at once if this run has a trusted ``latest`` checkpoint; otherwise
+    it waits for the first one, at most ``2 x latest_interval`` epoch times (``round_stop_max_wait`` before
+    the first epoch), so the member is not sent back to its round's start. The walltime and hard stops come
+    first.
 
     ``ExitInfo.reason``: ``walltime``, ``stopped`` (a control file), ``live_rule`` (``live_status`` /
     ``live_reason`` say which), whatever the exit code once the watchdog signalled; otherwise
@@ -421,8 +423,7 @@ def _supervise(proc, cfg, journal, outputs_dir, existing, deadline, logs_before,
     stop_reason, live = None, None
     alerted = None  # the status of the latest alert, to write it once per change
     window_checkpoint = "unset"  # latest checkpoint epoch when the walltime window was entered
-    wrote_round_stop = False
-    round_stop_since = None  # when another member's (or the user's) STOP_ROUND was first seen
+    round_stop_since = None  # when the user's STOP_ROUND was first seen
     while True:
         if run_dir is None and (run_dir := find_new_run_dir(outputs_dir, existing)) is not None:
             tail = _LogTail(run_dir / "deepx.log")
@@ -434,11 +435,11 @@ def _supervise(proc, cfg, journal, outputs_dir, existing, deadline, logs_before,
         t = now()
         wait_until = None  # a bound the next sleep must not overshoot
 
-        # (a) control files: STOP_{fold} at once; another's STOP_ROUND once this run has a latest checkpoint
+        # (a) control files: STOP_{fold} at once; the user's STOP_ROUND once this run has a latest checkpoint
         if (round_dir / f"STOP_{fold}").exists():
             stop_reason = "stopped"
             journal(f"control file STOP_{fold}: stopping")
-        elif (round_dir / "STOP_ROUND").exists() and not wrote_round_stop:
+        elif (round_dir / "STOP_ROUND").exists():
             if last_checkpoint_epoch(run_dir, cfg.checkpoint_settle_s, t) is not None:
                 stop_reason = "stopped"
                 journal("control file STOP_ROUND: stopping")
@@ -490,13 +491,17 @@ def _supervise(proc, cfg, journal, outputs_dir, existing, deadline, logs_before,
                 journal(f"hard stop: {check.status.value}: {check.reason}")
             elif check.status in _STATUS_POLICY:
                 mode = cfg.actions[_STATUS_POLICY[check.status]]
+                # W3 stops this member only, and only for a patience too large (wasting the GPU at the
+                # initial LR); a patience too small only alerts: the LR already dropped. The retune itself is
+                # pooled, at the end of the round
+                if mode == "auto" and check.status == MemberStatus.MISTUNED and not too_large(check.reason):
+                    mode = "ask"
                 if mode == "auto":
                     stop_reason, live = "live_rule", check
                     journal(f"live rule ({_STATUS_POLICY[check.status]} auto): {check.status.value}: {check.reason}")
                     if check.status == MemberStatus.MISTUNED:
-                        (round_dir / "STOP_ROUND").write_text(f"member {fold}: {check.reason}\n")
-                        wrote_round_stop = True
-                        journal("wrote STOP_ROUND: the round is re-decided on the pooled analysis")
+                        journal("this member stops itself; the other members train on, and the end of the round "
+                                "decides on a pooled retune")
                 elif mode == "ask" and alerted != check.status:
                     _write_alert(round_dir, fold, check, journal)
                     alerted = check.status

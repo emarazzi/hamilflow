@@ -53,7 +53,8 @@ def make_cfg(tmp_path, by_run, **kwargs):
     })
 
 
-WORKERS = {"train_worker": "gpu", "supervise_worker": "login"}
+# the graph job has its own tests (test_supervisor_graph.py): "/inputs" holds no data
+WORKERS = {"train_worker": "gpu", "supervise_worker": "login", "build_graph": False}
 
 
 def run(cycle, cfg, **maker):
@@ -120,7 +121,7 @@ def test_make_needs_both_workers(cycle, tmp_path, missing):
 def test_make_writes_round_1_and_the_state(cycle, tmp_path):
     cfg = make_cfg(tmp_path, {})
     flow = jobs.TrainingSupervisorMaker(cfg, BASE, 2, train_worker="gpu", resources_train={"gres": "gpu:2"},
-                                        supervise_worker="login", project="p").make(cycle)
+                                        supervise_worker="login", project="p", build_graph=False).make(cycle)
     assert [j.name for j in flow.jobs] == ["train_member_1_r1", "train_member_2_r1", "supervise_round_r1"]
     written = toml(cycle, 1, 1)
     assert written["data"]["outputs_dir"] == "./outputs_r1"
