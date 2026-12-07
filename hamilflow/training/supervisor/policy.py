@@ -106,6 +106,9 @@ class SupervisorConfig:
     # `overfit_min_epochs` epochs on
     overfit_min_epochs: int = 20
     overfit_n_stages: int = 2
+    # ... and the last of those stages gained less than this on the best val loss: a val/train that grows
+    # while val still improves is a widening gap (small datasets), not a reason to stop
+    overfit_max_gain: float = 0.05
 
     # limits. 10 rounds of 2-day jobs are ~8500 epochs, about the default max_epoch (10000)
     max_rounds: int = 10
@@ -143,7 +146,7 @@ class SupervisorConfig:
         if self.resume_from not in _LOAD_MODEL_TYPES:
             raise ValueError(f"resume_from must be one of {_LOAD_MODEL_TYPES}, got {self.resume_from!r}")
         positive = ("conv_tol", "done_scale", "poll_s", "divergence_factor", "retune_slack",
-                    "retune_threshold", "overfit")
+                    "retune_threshold", "overfit", "overfit_max_gain")
         for name in positive:
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be > 0, got {getattr(self, name)!r}")
@@ -185,7 +188,8 @@ class SupervisorConfig:
         min_scale = SchedulerConfig.min_learning_rate_scale if self.min_scale is None else self.min_scale
         return {"monitor": self.monitor, "conv_tol": self.conv_tol, "conv_stages": self.conv_stages,
                 "done_scale": self.done_scale, "overfit": self.overfit, "min_scale": min_scale,
-                "overfit_min_epochs": self.overfit_min_epochs, "overfit_n_stages": self.overfit_n_stages}
+                "overfit_min_epochs": self.overfit_min_epochs, "overfit_n_stages": self.overfit_n_stages,
+                "overfit_max_gain": self.overfit_max_gain}
 
     def shared_overrides(self) -> dict:
         """What the supervisor sets in every member's train.toml."""
@@ -377,7 +381,8 @@ def _member_status(member: MemberAnalysis, analysis: TrainingAnalysis, cfg: Supe
     if member.overfitting:
         judged = member.stages[member.overfit_stage_index]
         return LiveCheck(MemberStatus.OVERFIT, f"val/train grew from {member.stages[0].val_over_train:.2f} to "
-                                               f"{judged.val_over_train:.2f}")
+                                               f"{judged.val_over_train:.2f}, val gained {judged.gain:.1%} in "
+                                               "its last stage")
     reason = _mistuned(member, analysis, cfg)
     if reason:
         return LiveCheck(MemberStatus.MISTUNED, reason)

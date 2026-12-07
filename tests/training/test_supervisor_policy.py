@@ -163,7 +163,7 @@ def test_w1_ignores_a_nan_in_an_earlier_job(tmp_path):
 
 def test_w2_converged_and_overfit(tmp_path):
     assert live_check([converged_log(tmp_path, 1)], SupervisorConfig())[0] == MemberStatus.CONVERGED
-    val, scale = stepped([1.0, 0.9, 0.85, 0.84])  # val/train high in two completed stages: persistent
+    val, scale = stepped([1.0, 0.9, 0.88, 0.87])  # val/train high in two completed stages, val stalled (2.3 %)
     path = write_log(tmp_path / "over.log", np.repeat([1.0, 0.5, 0.3, 0.28], 5), val=val, scale=scale)
     status, reason, _ = live_check([path], SupervisorConfig())
     assert status == MemberStatus.OVERFIT and "val/train grew" in reason
@@ -288,7 +288,7 @@ def test_converged_member_is_done(tmp_path):
 
 
 def test_overfit_member_is_done_after_approval(tmp_path):
-    val, scale = stepped([1.0, 0.9, 0.85, 0.84])  # val/train high in two completed stages: persistent
+    val, scale = stepped([1.0, 0.9, 0.88, 0.87])  # val/train high in two completed stages, val stalled (2.3 %)
     log = member_log(tmp_path, 1, np.repeat([1.0, 0.5, 0.3, 0.28], 5), val=val, scale=scale)
     action = decide({1: [log]}, {1: WALLTIME}).actions[1]
     assert (action.action, action.cause, action.needs_approval, action.overfitting) == ("done", "overfit", True, True)
@@ -387,7 +387,7 @@ def test_off_for_retune_and_overfit_resumes_and_for_finished_is_done(tmp_path):
     log = member_log(tmp_path, 1, decay_then_noise())
     info = ExitInfo("live_rule", live_status="mistuned")
     assert decide({1: [log]}, {1: info}, SupervisorConfig(actions={"retune": "off"})).actions[1].action == "resume"
-    val, scale = stepped([1.0, 0.9, 0.85, 0.84])  # val/train high in two completed stages: persistent
+    val, scale = stepped([1.0, 0.9, 0.88, 0.87])  # val/train high in two completed stages, val stalled (2.3 %)
     over = member_log(tmp_path, 2, np.repeat([1.0, 0.5, 0.3, 0.28], 5), val=val, scale=scale)
     action = decide({2: [over]}, {2: WALLTIME}, SupervisorConfig(actions={"stop_overfit": "off"})).actions[2]
     assert (action.action, action.overfitting) == ("resume", True)

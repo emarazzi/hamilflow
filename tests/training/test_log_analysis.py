@@ -1025,19 +1025,26 @@ def test_numbering_that_does_not_continue_falls_back_on_the_scale_with_a_warning
 # ---------------------------------- overfitting: persistent over stages ----------------------------------
 
 
-def _restarted(tmp_path, ratios, stage_len=30):
+def _restarted(tmp_path, ratios, stage_len=30, flat_last=False, analysis=False, **kwargs):
     """120 epochs at scale 1 with val/train 0.89, then a new-optimizer restart at half the LR (a divergence
-    restart or a retune) with one stage per entry of ``ratios`` (val/train), the LR halving between them."""
+    restart or a retune) with one stage per entry of ``ratios`` (val/train), the LR halving between them.
+    ``flat_last``: the last stage's val stays at the previous stage's last value while train goes on down
+    (no val gain, val/train growing from that stage's ratio). ``analysis``: return the whole analysis
+    (``kwargs`` go to ``analyze_training_logs``), not the member."""
     train1 = 1e-3 * 0.99 ** np.arange(120)
     first = write_log(tmp_path / "2026-11-29_10-00-00" / "deepx.log", train1, val=0.89 * train1)
     n = stage_len * len(ratios)
     train2 = train1[-1] * 0.99 ** np.arange(1, n + 1)
     ratio = np.repeat(ratios, stage_len)
     scale = np.repeat(0.5 ** np.arange(len(ratios)), stage_len)
-    second = write_log(tmp_path / "2026-11-29_11-00-00" / "deepx.log", train2, val=ratio * train2, scale=scale,
+    val2 = ratio * train2
+    if flat_last:
+        val2[-stage_len:] = val2[-stage_len - 1]
+    second = write_log(tmp_path / "2026-11-29_11-00-00" / "deepx.log", train2, val=val2, scale=scale,
                        lr0="0.0005", continued_from=str(tmp_path / "2026-11-29_10-00-00"),
                        load_model_type="best", continuation=NEW_OPTIMIZER)
-    return analyze_training_logs([[first, second]]).members[0]
+    result = analyze_training_logs([[first, second]], **kwargs)
+    return result if analysis else result.members[0]
 
 
 def test_one_inflated_stage_after_a_restart_is_not_overfitting(tmp_path):
@@ -1050,9 +1057,25 @@ def test_one_inflated_stage_after_a_restart_is_not_overfitting(tmp_path):
     assert not member.overfitting
 
 
-def test_overfitting_persisting_over_two_stages(tmp_path):
-    member = _restarted(tmp_path, [1.4, 1.5])
-    assert member.overfitting and member.overfit_stage_index == len(member.stages) - 1
+def test_overfitting_persisting_over_two_stages_with_val_stalled(tmp_path):
+    member = _restarted(tmp_path, [1.4, 1.5], flat_last=True)
+    assert member.stages[-1].gain < 0.05
+    assert member.overfitting and not member.gap_widening
+    assert member.overfit_stage_index == len(member.stages) - 1
+
+
+def test_a_growing_gap_while_val_still_improves_is_not_overfitting(tmp_path):
+    """Cycle 1 of the carbon set (2026-12-05): val/train 2.4-7.7x its first stage in every member, but each
+    member's last stage still gained 5-6 % on val. A widening gap, reported, no stop."""
+    analysis = _restarted(tmp_path, [1.4, 1.5], analysis=True)  # val falls with train: ~26 % gain per stage
+    member = analysis.members[0]
+    assert member.stages[-1].gain > 0.05
+    assert member.gap_widening and not member.overfitting
+    report = format_report(analysis)
+    assert "gap widening: val/train 0.89 -> 1.50, val still improving" in report
+    assert "overfitting?" not in report
+    stalled = _restarted(tmp_path / "b", [1.4, 1.5], overfit_max_gain=0.5)
+    assert stalled.overfitting and not stalled.gap_widening  # a higher bar: the same gain counts as stalled
 
 
 def test_a_young_running_stage_does_not_count():

@@ -80,7 +80,7 @@ ACTIONS = {
     "stop_converged": "auto",  # converged -> done (off: keep training)
     "retune": "ask",  # pooled patience/cooldown suggestion -> new optimizer from best, LR carried over
     "divergence": "ask",  # val > 10 x best for 5 epochs -> restart from best at half the LR (off: give up)
-    "stop_overfit": "ask",  # val/train grew -> done (best-val checkpoint)
+    "stop_overfit": "ask",  # val/train grew and val stalled (< overfit_max_gain) -> done (best-val checkpoint)
     "finished_not_converged": "ask",  # deeph-train ended at min scale / max_epoch without converging
 }
 # A nan/inf loss always stops the run, whatever the policy; restarting it follows "divergence".
