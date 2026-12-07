@@ -49,7 +49,7 @@ jobflow/atomate2 flows that produce DeepH-ready data from FHI-aims, one job per 
 
 ### Uncertainty quantification — `hamilflow.uncertainty`
 
-Tools that estimate how uncertain an ensemble of DeepH predictions is, both on the Hamiltonian matrices and on the band structures, measured against DFT references. This module is still changing quickly, so expect its API to move. See [examples/uncertainty/](examples/uncertainty).
+Tools that estimate how uncertain an ensemble of DeepH predictions is, both on the Hamiltonian matrices and on the band structures, measured against DFT references. See [examples/uncertainty/](examples/uncertainty).
 
 ### Learning ΔH = H − H0
 
