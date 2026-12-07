@@ -167,6 +167,43 @@ def clean_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+_OOM_RE = re.compile(r"RESOURCE_EXHAUSTED: Out of memory while trying to allocate (\d+) bytes")
+_EDGES_RE = re.compile(r"Number of edges each batch: `\[(\d+)\]`(?:, `\[(\d*)\]`)?")
+_CRASH_TAIL_BYTES = 1 << 20  # the progress bar keeps one long line: 1 MiB holds the traceback with room to spare
+
+
+def crash_detail(out_path, start: int = 0, run_dir=None, env: Mapping[str, str] | None = None) -> str | None:
+    """What killed a crashed trainer, in words, from the end of its output (``out_path`` from byte
+    ``start``, where this run's output begins): for now the XLA "out of memory" of the GPU, with the
+    size it asked for, the largest graph of a train/val batch (the ``deepx.log`` header in ``run_dir``)
+    and whether ``XLA_PYTHON_CLIENT_MEM_FRACTION`` was set in the trainer's environment (unset: JAX
+    caps itself at 75 % of the GPU). None if the output names no known cause."""
+    out_path = Path(out_path)
+    if not out_path.is_file():
+        return None
+    with open(out_path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(max(start, size - _CRASH_TAIL_BYTES))
+        text = f.read().decode("utf-8", errors="replace")
+    if "RESOURCE_EXHAUSTED" not in text:
+        return None
+    parts = ["GPU out of memory (XLA RESOURCE_EXHAUSTED)"]
+    if sizes := [int(n) for n in _OOM_RE.findall(text)]:
+        parts[0] += f", asking for {max(sizes) / 2**30:.2f} GiB in one block"
+    if run_dir is not None and (log := Path(run_dir) / "deepx.log").is_file():
+        with open(log, encoding="utf-8", errors="replace") as f:
+            header = f.read(1 << 16)  # the dataloader lines come before the first epoch
+        if match := _EDGES_RE.search(header):
+            train, val = match.group(1), match.group(2)
+            parts.append(f"largest batch {train} edges in train" + (f", {val} in val" if val else ""))
+    env = os.environ if env is None else env
+    fraction = env.get("XLA_PYTHON_CLIENT_MEM_FRACTION")
+    parts.append(f"XLA_PYTHON_CLIENT_MEM_FRACTION={fraction}" if fraction else
+                 "XLA_PYTHON_CLIENT_MEM_FRACTION not set in the job (JAX default 0.75 of the GPU, unless the "
+                 "train command sets it)")
+    return "; ".join(parts)
+
+
 # ---------------------------------- the current log ----------------------------------
 
 
@@ -401,16 +438,28 @@ def run_supervised(
     out_path = cwd / f"{train_toml.stem}.out"
     journal(f"node {socket.gethostname()}, GPU: {_gpu_description(env)}")
     journal(f"start: {command} in {cwd}, output in {out_path.name}")
+    trainer_env = clean_env(env)
     with open(out_path, "ab") as out:
+        out_start = out.tell()  # the output is appended: only what this run writes counts for its crash
         try:
-            proc = subprocess.Popen(command, cwd=cwd, env=clean_env(env), stdout=out, stderr=subprocess.STDOUT,
+            proc = subprocess.Popen(command, cwd=cwd, env=trainer_env, stdout=out, stderr=subprocess.STDOUT,
                                     start_new_session=True)
         except OSError as error:
             journal(f"could not start the trainer: {error}")
             return ExitInfo("crashed", return_code=None)
     try:
-        return _supervise(proc, cfg, journal, outputs_dir, existing, deadline, list(member_logs_before),
+        info = _supervise(proc, cfg, journal, outputs_dir, existing, deadline, list(member_logs_before),
                           round_dir, fold, shared_overrides, now, sleep)
+        if info.reason == "crashed":
+            try:
+                detail = crash_detail(out_path, out_start, info.run_dir, trainer_env)
+            except Exception:  # noqa: BLE001 - a diagnosis must never cost the ExitInfo
+                journal("crash diagnosis failed:\n" + traceback.format_exc().rstrip())
+                detail = None
+            if detail:
+                journal(f"crash cause: {detail}")
+                info = dataclasses.replace(info, crash_detail=detail)
+        return info
     finally:
         if proc.returncode is None:  # only on an error in the watchdog itself: never leave the trainer behind
             journal("watchdog error: killing the trainer")

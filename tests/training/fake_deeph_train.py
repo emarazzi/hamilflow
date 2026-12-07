@@ -154,9 +154,22 @@ def main(toml_path: str, spec_path: str) -> int:
         lines.append(f"{stamp()} [model] We are loading the `{continued['load_model_type']}` model inside "
                      f"`{continued['previous_output_dir']}`. We are using the origin training dataset, and "
                      f"{optimizer}.")
+    if spec.get("oom"):  # out of GPU memory in the first step, as deeph-train 1.0.6 on an A100 (2026-12-04)
+        lines.insert(2, f"{stamp()} [dataloader] Data sharding way: `2`. Batch size: `1`. Number of nodes each "
+                        "batch: `[218]`, `[202]`, `[]`. Number of edges each batch: `[160076]`, `[114328]`, `[]`.")
     log = run_dir / "deepx.log"
     with open(log, "w") as f:
         f.write("\n".join(lines) + "\n")
+    if spec.get("oom"):
+        print("  +-[sub-do] Epoch 1 | Train:   0%|          | 0/79 [00:00<?, ?step/s]2026-12-04 16:24:41.920750: W "
+              "external/xla/xla/tsl/framework/bfc_allocator.cc:501] Allocator (GPU_0_bfc) ran out of memory trying "
+              "to allocate 58.81GiB (rounded to 63149245184)requested by op\n"
+              "E1204 16:24:41.921778 1343260 pjrt_stream_executor_client.cc:2916] Execution of replica 0 failed: "
+              "RESOURCE_EXHAUSTED: Out of memory while trying to allocate 63149245184 bytes. "
+              "[tf-allocator-allocation-error='']\nTraceback (most recent call last):\n"
+              "jaxlib._jax.XlaRuntimeError: RESOURCE_EXHAUSTED: Out of memory while trying to allocate 63149245184 "
+              "bytes.: while running replica 0 and partition 0 of a replicated computation", flush=True)
+        return 1
     best = math.inf
     try:
         for i in range(n):

@@ -224,6 +224,8 @@ class ExitInfo:
     # the highest latest checkpoint on disk, trusted or not: above last_checkpoint_epoch, the resume pins
     # load_model_epoch to the trusted one
     newest_checkpoint_epoch: int | None = None
+    # with reason "crashed": what the trainer's output says killed it, in words (e.g. GPU out of memory), or None
+    crash_detail: str | None = None
 
     def __post_init__(self):
         if self.reason not in EXIT_REASONS:
@@ -817,6 +819,8 @@ def _decide(j, info: ExitInfo | None, member: MemberAnalysis | None, analysis, l
     if info is None or info.reason == "crashed":
         n = _consecutive_crashes(history, j)
         what = "no exit info (the job never returned)" if info is None else f"exit code {info.return_code}"
+        if info is not None and info.crash_detail:
+            what += f": {info.crash_detail}"
         if n >= cfg.max_crash_restarts:
             return MemberAction(j, "give_up", "crash", f"crashed ({what}) after {n} consecutive crash restarts",
                                 MemberStatus.CRASHED.value)

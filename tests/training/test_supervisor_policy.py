@@ -571,6 +571,17 @@ def test_crash_without_a_checkpoint_per_exit_info_repeats_the_previous_action(tm
     assert action.fold_overrides == first.actions[1].fold_overrides
 
 
+
+def test_crash_reason_names_the_crash_detail(tmp_path):
+    log, _, history = retuned_round_1(tmp_path)
+    second = member_log(tmp_path, 1, still_improving(8), round_=2, continued_from=f"/x/{RUN}",
+                        continuation=NEW_OPTIMIZER)
+    info = ExitInfo("crashed", return_code=1, crash_detail="GPU out of memory (XLA RESOURCE_EXHAUSTED)")
+    action = decide({1: [log, second]}, {1: info}, SupervisorConfig(), history).actions[1]
+    assert "crashed (exit code 1: GPU out of memory (XLA RESOURCE_EXHAUSTED))" in action.reason
+    old = {k: v for k, v in info.to_dict().items() if k != "crash_detail"}  # an ExitInfo from before the field
+    assert ExitInfo.from_dict(old).crash_detail is None
+
 def test_crash_after_a_checkpoint_of_a_retuned_run_resumes_it_with_its_own_settings(tmp_path):
     log, first, history = retuned_round_1(tmp_path)
     retuned = first.actions[1].fold_overrides["process"]["train"]

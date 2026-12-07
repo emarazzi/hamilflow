@@ -157,6 +157,31 @@ def test_trainer_crash_is_crashed(fold):
     assert info.run_dir is not None
 
 
+def test_gpu_out_of_memory_is_named(fold, monkeypatch):
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
+    info, journal = run(fold, {"oom": True})
+    assert (info.reason, info.return_code, info.last_epoch) == ("crashed", 1, None)
+    assert info.crash_detail == (
+        "GPU out of memory (XLA RESOURCE_EXHAUSTED), asking for 58.81 GiB in one block; largest batch 160076 edges "
+        "in train, 114328 in val; XLA_PYTHON_CLIENT_MEM_FRACTION not set in the job (JAX default 0.75 of the GPU, "
+        "unless the train command sets it)")
+    assert f"crash cause: {info.crash_detail}" in journal
+    assert ExitInfo.from_dict(json.loads(json.dumps(info.to_dict()))) == info
+
+
+def test_gpu_out_of_memory_reports_the_memory_fraction(fold, monkeypatch):
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.95")
+    info, _ = run(fold, {"oom": True})
+    assert info.crash_detail.endswith("; XLA_PYTHON_CLIENT_MEM_FRACTION=0.95")
+
+
+def test_an_earlier_runs_out_of_memory_is_not_this_crash(fold):
+    _, first = run(fold, {"oom": True})
+    info, journal = run(fold, {"n_epochs": 50, "crash_at": 3})  # same train_r1.out and journal, appended
+    assert info.reason == "crashed" and info.crash_detail is None
+    assert "crash cause" in first and "crash cause" not in journal[len(first):]
+
+
 def test_trainer_exiting_before_its_run_dir_is_crashed(fold):
     info, journal = run(fold, {"no_run_dir": True})
     assert (info.reason, info.return_code, info.run_dir, info.last_checkpoint_epoch) == ("crashed", 1, None, None)
