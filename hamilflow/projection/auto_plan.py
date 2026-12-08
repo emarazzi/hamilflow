@@ -91,9 +91,9 @@ DEFAULT_N_KPOINTS = 4
 # an eigenvalue below this, at any checked k-point.
 MIN_S_RR_EIGENVALUE = 1e-6
 # Sanity check of the Hamiltonian and of the selectors, per atom: the on-site (H, S) energy of the deepest removed
-# shell must be within SHELL_ENERGY_TOLERANCE_FRACTION * depth below the HOMO of its free-atom level (that offset is
-# the atom's SCF shift), the other removed shells within max(SHELL_ENERGY_TOLERANCE_EV,
-# SHELL_ENERGY_TOLERANCE_FRACTION * depth) of their level plus the shift. It catches a Delta H = H - H0 converted without its hamiltonian0.h5 (on-site energies near 0, not at the
+# shell must be within max(SHELL_ENERGY_TOLERANCE_EV, SHELL_ENERGY_TOLERANCE_FRACTION * depth below the HOMO) of
+# its free-atom level (that offset is the atom's SCF shift), the other removed shells within the same limit of their
+# level plus the shift. It catches a Delta H = H - H0 converted without its hamiltonian0.h5 (on-site energies near 0, not at the
 # core levels) and selectors pointing at the wrong basis shell.
 SHELL_ENERGY_TOLERANCE_EV = 5.0
 SHELL_ENERGY_TOLERANCE_FRACTION = 0.1
@@ -479,9 +479,9 @@ def _check_shell_energies(
 
     The SCF potential shifts all core levels of an atom by about the same amount (several eV in ionic
     compounds), so the shift is estimated from the atom's deepest removed shell, which only has to be within
-    ``SHELL_ENERGY_TOLERANCE_FRACTION`` x its depth (a Delta H puts it near 0, off by ~ its whole depth). The
-    other removed shells of the atom must then be within max(``SHELL_ENERGY_TOLERANCE_EV``,
-    ``SHELL_ENERGY_TOLERANCE_FRACTION`` x depth) of their level plus that shift (catches swapped selectors).
+    max(``SHELL_ENERGY_TOLERANCE_EV``, ``SHELL_ENERGY_TOLERANCE_FRACTION`` x its depth) (a Delta H puts it near
+    0, off by ~ its whole depth). The other removed shells of the atom must then be within the same limit of
+    their level plus that shift (catches swapped selectors).
     """
     if free_atom_levels is None or not rm:
         return []
@@ -504,10 +504,9 @@ def _check_shell_energies(
             if deepest:  # the deepest shell: sets the atom's shift
                 shift = onsite - level
                 diff = shift
-                threshold = SHELL_ENERGY_TOLERANCE_FRACTION * depth
             else:
                 diff = onsite - level - shift
-                threshold = max(SHELL_ENERGY_TOLERANCE_EV, SHELL_ENERGY_TOLERANCE_FRACTION * depth)
+            threshold = max(SHELL_ENERGY_TOLERANCE_EV, SHELL_ENERGY_TOLERANCE_FRACTION * depth)
             entry = {"atom_index": atom_index, "element": el, "shell": sel, "free_atom_energy_eV": level,
                      "onsite_energy_eV": onsite, "atom_shift_eV": shift, "difference_eV": diff,
                      "threshold_eV": threshold, "sets_shift": deepest, "ok": abs(diff) <= threshold}
@@ -559,8 +558,8 @@ def check_removal_plan(
 
     ``free_atom_levels``: ``{(element, selector): (free-atom energy, depth below the HOMO)}`` (eV) of the removed
     shells. At the first k-point the removed shells' on-site energies are then checked per atom (see
-    :func:`_check_shell_energies`: the deepest one within ``SHELL_ENERGY_TOLERANCE_FRACTION`` x depth sets the
-    atom's shift, the others within max(``SHELL_ENERGY_TOLERANCE_EV``, fraction x depth) after it), else
+    :func:`_check_shell_energies`: the deepest one sets the atom's shift, all within max(``SHELL_ENERGY_TOLERANCE_EV``,
+    ``SHELL_ENERGY_TOLERANCE_FRACTION`` x depth), the others after subtracting it), else
     ``ValueError`` (wrong Hamiltonian, e.g. a Delta H without its H0, or wrong selectors); the comparison is in
     ``shell_energy_check``.
     """

@@ -540,3 +540,23 @@ def test_delta_h_is_refused_by_the_shift_of_the_deepest_shell(make_synthetic_str
     _set_mo_core_levels(structure, 0.5, -0.3)  # Delta H: the core levels near 0
     with pytest.raises(ValueError, match=r"Mo 1s: .*\(shift \+20000.50 eV, limit 1999.50 eV\)"):
         check_removal_plan(structure.path, MO_S_AND_P_PLAN, free_atom_levels=MO_LEVELS)
+
+
+SHALLOW_LEVELS = {("Mo", "1s"): (-50.0, 45.0), ("Mo", "1p"): (-30.0, 25.0)}  # e.g. Li 1s under "semicore"
+
+
+def test_a_shallow_deepest_shell_gets_the_floor(make_synthetic_structure):
+    """0.1 x 45 eV = 4.5 eV, but the 5 eV floor applies: a 4.9 eV SCF shift passes."""
+    structure = make_synthetic_structure()
+    _set_mo_core_levels(structure, -50.0 + 4.9, -30.0 + 4.9)
+    deepest, _ = check_removal_plan(structure.path, MO_S_AND_P_PLAN, free_atom_levels=SHALLOW_LEVELS)[
+        "shell_energy_check"]
+    assert deepest["sets_shift"] and deepest["ok"] and deepest["threshold_eV"] == 5.0
+    assert deepest["atom_shift_eV"] == pytest.approx(4.9)
+
+
+def test_a_shallow_delta_h_is_still_refused(make_synthetic_structure):
+    structure = make_synthetic_structure()
+    _set_mo_core_levels(structure, 0.5, -0.3)
+    with pytest.raises(ValueError, match=r"Mo 1s: .*\(shift \+50.50 eV, limit 5.00 eV\)"):
+        check_removal_plan(structure.path, MO_S_AND_P_PLAN, free_atom_levels=SHALLOW_LEVELS)
