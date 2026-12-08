@@ -5,6 +5,8 @@ references and errors. Nothing runs here; the mocked end-to-end runs are in test
 
 import json
 
+import h5py
+import numpy as np
 import pytest
 from ase.build import bulk
 from ase.io import write
@@ -83,8 +85,8 @@ def test_scf_flow_checks_on_the_representatives_own_conversions(tmp_path, trajec
     assert [f.name for f in flow.jobs] == ["0", "1", "2", "auto_removal_plan"]
 
 
-def test_placeholder_conversions_get_h0_only_runs_of_the_representatives(tmp_path, trajectory):
-    """Overlap-only runs with keep_h0=False keep only a zero Hamiltonian: the representatives run once more."""
+def test_placeholder_conversions_are_converted_again_keeping_h0(tmp_path, trajectory):
+    """Overlap-only runs with keep_h0=False: the representative's stop run is converted once more, keeping H0."""
     flow = GenerateOvlOnlyAimsToProjectedDeephData(
         projection_config=_schur(tmp_path, _auto(tmp_path), overlap_only=True, write_dummy_hamiltonian=True),
         structures_path=trajectory,
@@ -94,21 +96,17 @@ def test_placeholder_conversions_get_h0_only_runs_of_the_representatives(tmp_pat
         keep_h0=False,
     ).make()
     jobs = _jobs(flow)
-    assert {n for n in jobs if "_h0_" in n} == {"aims_static_h0_1", "collect_h0_1", "convert_h0_1"}
-    h0_params = jobs["aims_static_h0_1"].maker.input_set_generator.user_params
-    run_params = jobs["aims_static_1"].maker.input_set_generator.user_params
-    assert "output_rs_matrices_stop" in h0_params
-    assert h0_params["k_grid"] == run_params["k_grid"] == [3, 3, 3]
-    assert h0_params["species_dir"] == run_params["species_dir"]
-    convert_h0 = jobs["convert_h0_1"].function_kwargs
-    assert convert_h0["dummy_hamiltonian"] is True and convert_h0["keep_h0"] is True
-    assert convert_h0["output_dir"] == tmp_path / "auto" / "deeph_h0"
+    # no FHI-aims run again: one extra conversion of the representative (SiC, frame 1)
+    assert {n for n in jobs if "_h0_" in n} == {"convert_h0_1"}
+    kwargs = jobs["convert_h0_1"].function_kwargs
+    assert kwargs["dummy_hamiltonian"] is True and kwargs["keep_h0"] is True
+    assert kwargs["output_dir"] == tmp_path / "auto" / "deeph_h0"
+    assert kwargs["collection_output"].uuid == jobs["collect_1"].uuid
+    # after the structure's own conversion, which unzips and re-zips the same run folder
+    assert kwargs["upstream_output"].uuid == jobs["convert_1"].uuid
     assert jobs["convert_1"].function_kwargs["keep_h0"] is False  # the flow's own conversions are unchanged
-    assert jobs["collect_h0_1"].function_kwargs["collected_runs_root"] == tmp_path / "auto" / "aims_h0"
     (rep,) = jobs[AUTO_REMOVAL_PLAN_JOB_NAME].function_kwargs["representatives"]
     assert rep.uuid == jobs["convert_h0_1"].uuid
-    # the runs do not wait for the plan
-    assert not any(isinstance(v, OutputReference) for v in jobs["aims_static_0"].function_kwargs.values())
 
 
 def test_user_plan_flow_is_unchanged(tmp_path, trajectory):
@@ -162,18 +160,19 @@ def test_overlap_only_flow_reuses_its_own_runs(tmp_path, trajectory):
     assert plan.uuid == jobs[AUTO_REMOVAL_PLAN_JOB_NAME].uuid
 
 
-def test_collected_placeholder_runs_cannot_be_checked(tmp_path):
+def test_collected_placeholder_runs_are_converted_again(tmp_path):
     run = tmp_path / "runs" / "si"
     run.mkdir(parents=True)
     (run / "geometry.in").write_text("atom 0 0 0 Si\n")
-    with pytest.raises(ValueError, match="keep_h0=True"):
-        GenerateOvlOnlyAimsToProjectedDeephData(
-            projection_config=_schur(tmp_path, _auto(tmp_path), overlap_only=True),
-            source_run_dirs=[run],
-            aims_maker=None,
-            aims_to_deeph_config=ConvertAimsToDeephConfig(output_dir=tmp_path / "deeph"),
-            keep_h0=False,
-        ).make()
+    jobs = _jobs(GenerateOvlOnlyAimsToProjectedDeephData(
+        projection_config=_schur(tmp_path, _auto(tmp_path), overlap_only=True),
+        source_run_dirs=[run],
+        aims_maker=None,
+        collected_runs_root=tmp_path / "collected",
+        aims_to_deeph_config=ConvertAimsToDeephConfig(output_dir=tmp_path / "deeph"),
+        keep_h0=False,
+    ).make())
+    assert jobs["convert_h0_si"].function_kwargs["upstream_output"].uuid == jobs["convert_si"].uuid
 
 
 def _collect_only_dft(tmp_path, with_h0=False):
@@ -243,25 +242,6 @@ def test_aims_flows_reject_aims_run_dirs(tmp_path, trajectory):
         ).make()
 
 
-def test_custom_aims_maker_is_rejected(tmp_path, trajectory):
-    from jobflow import Maker
-
-    class CustomMaker(Maker):
-        name: str = "custom"
-
-        def make(self, structure):  # pragma: no cover - never called
-            raise NotImplementedError
-
-    dft = GenerateAimsDFTData(
-        structures_path=trajectory,
-        aims_maker=CustomMaker(),
-        aims_to_deeph_config=ConvertAimsToDeephConfig(output_dir=tmp_path / "deeph", dummy_hamiltonian=True),
-    )
-    # only an extra H0-only run (zero placeholder Hamiltonians) needs to reproduce the custom maker's settings
-    with pytest.raises(ValueError, match="custom CustomMaker"):
-        GenerateAimsToProjectedDeephData(dft_data_flow=dft, projection_config=_schur(tmp_path, _auto(tmp_path))).make()
-
-
 @pytest.mark.parametrize(
     "kwargs",
     [{"tier": "valence"}, {"tier": -5.0}, {"tolerance_meV": 0}, {"window_factor": -1}, {"n_kpoints": 0},
@@ -288,6 +268,8 @@ def _deeph_root(tmp_path, runs=("si", "sic")):
         d.mkdir(parents=True)
         n_orb = sum(2 * sum(2 * l + 1 for l in ls) for ls in orbital_map.values())
         (d / "info.json").write_text(json.dumps({"elements_orbital_map": orbital_map, "orbits_quantity": n_orb}))
+        with h5py.File(d / "hamiltonian.h5", "w") as f:
+            f["entries"] = np.ones(4)
     for name in runs:
         run = tmp_path / "aims_runs" / name
         run.mkdir(parents=True)
@@ -372,6 +354,29 @@ def test_projection_only_flow_runs_with_the_auto_plan(tmp_path, make_synthetic_s
     plan = json.loads((tmp_path / "auto" / "removal_plan_schur.json").read_text())
     assert [(r["target_elements"], r["remove_shells"]) for r in plan["rules"]] == [(["Mo"], ["1s"])]
     report = json.loads((tmp_path / "auto" / "auto_removal_plan_report.json").read_text())
-    assert report["representatives"][0]["hamiltonian"] == "H"
+    assert report["representatives"][0]["hamiltonian"].startswith("H (hamiltonian.h5")
     info = json.loads((tmp_path / "schur" / "cell" / "info.json").read_text())
     assert info["elements_orbital_map"] == {"Mo": [1], "S": [0]}
+
+
+def test_projection_only_flow_refuses_a_placeholder_representative_early(tmp_path):
+    from hamilflow.projection.io import zero_h5_entries
+
+    root = _deeph_root(tmp_path)
+    zero_h5_entries(root / "sic" / "hamiltonian.h5")
+    with pytest.raises(ValueError, match="representative 'sic'.*zero placeholder"):
+        GenerateProjectedDeephInputs(
+            deeph_inputs_root=root,
+            projection_config=_schur(tmp_path, _auto(tmp_path, aims_run_dirs=tmp_path / "aims_runs")),
+        ).make()
+
+
+def test_projection_only_override_without_a_run_says_so(tmp_path):
+    root = _deeph_root(tmp_path)
+    auto = _auto(tmp_path, aims_run_dirs=tmp_path / "aims_runs", representatives=["c", "sic"])
+    with pytest.raises(ValueError, match=r"\['c'\] have no FHI-aims run folder"):
+        GenerateProjectedDeephInputs(deeph_inputs_root=root, projection_config=_schur(tmp_path, auto)).make()
+
+
+def test_auto_config_stores_n_kpoints_as_int(tmp_path):
+    assert _auto(tmp_path, n_kpoints=3.0).n_kpoints == 3 and isinstance(_auto(tmp_path, n_kpoints=3.0).n_kpoints, int)

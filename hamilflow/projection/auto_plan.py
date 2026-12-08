@@ -25,7 +25,9 @@ The plan is made in three steps, all from files FHI-aims and the DeepH conversio
    coupling estimate (among the shallowest removed shell of each element of a failing structure), until every
    structure passes. Writes the plan (an ordinary removal-plan JSON) and a report.
 
-Only spinless data is supported, like the projection itself.
+Only spinless data is supported, like the projection itself. Parser limits: FHI-aims species names must be element
+symbols (as written by pymatgen/atomate2), and the first atom of every species must have an index <= 999 (FHI-aims
+writes '***' above that in ``basis-indices.out``).
 """
 
 from __future__ import annotations
@@ -69,6 +71,7 @@ __all__ = [
     "removal_plan_payload",
     "resolve_tier_cutoff",
     "select_representatives",
+    "usable_hamiltonian",
 ]
 
 # Depth below the free atom's highest occupied level (eV) beyond which a fully occupied shell is removed.
@@ -87,6 +90,16 @@ DEFAULT_N_KPOINTS = 4
 # S_rr (the overlap of the removed functions) is inverted by the Schur reduction: refuse a plan whose S_rr has
 # an eigenvalue below this, at any checked k-point.
 MIN_S_RR_EIGENVALUE = 1e-6
+# Sanity check of the Hamiltonian and of the selectors: the on-site (H, S) energy of every removed shell must be
+# within max(SHELL_ENERGY_TOLERANCE_EV, SHELL_ENERGY_TOLERANCE_FRACTION * depth below the HOMO) of its free-atom
+# level. It catches a Delta H = H - H0 converted without its hamiltonian0.h5 (on-site energies near 0, not at the
+# core levels) and selectors pointing at the wrong basis shell.
+SHELL_ENERGY_TOLERANCE_EV = 5.0
+SHELL_ENERGY_TOLERANCE_FRACTION = 0.1
+
+# What the check ran on (the "hamiltonian" field of its result)
+HAMILTONIAN_H0 = "H0 (hamiltonian0.h5)"
+HAMILTONIAN_H = "H (hamiltonian.h5: the SCF H, or the H0 of a stop run converted as is)"
 
 PLAN_FILENAME = "removal_plan_schur.json"
 REPORT_FILENAME = "auto_removal_plan_report.json"
@@ -405,19 +418,45 @@ def check_kpoints(r_span: Sequence[int], n_kpoints: int = DEFAULT_N_KPOINTS) -> 
     return np.vstack([mesh[:1], rest[idx]])
 
 
+def usable_hamiltonian(deeph_dir: str | Path) -> str:
+    """
+    Which Hamiltonian :func:`check_removal_plan` would use in ``deeph_dir`` (``HAMILTONIAN_H0`` or
+    ``HAMILTONIAN_H``), from the files alone: cheap, for checks at flow construction. Raises ``ValueError`` when
+    there is no ``hamiltonian0.h5`` and ``hamiltonian.h5`` is missing or a zero placeholder (no stored entries,
+    or zeros in its first entries).
+    """
+    import h5py
+
+    deeph_dir = Path(deeph_dir)
+    if (deeph_dir / DEEPX_HAMILTONIAN0_FILENAME).is_file():
+        return HAMILTONIAN_H0
+    h_file = deeph_dir / DEEPX_HAMILTONIAN_FILENAME
+    if not h_file.is_file():
+        raise ValueError(f"{deeph_dir} has neither {DEEPX_HAMILTONIAN0_FILENAME} nor {DEEPX_HAMILTONIAN_FILENAME}")
+    with h5py.File(h_file, "r") as f:
+        entries = f["entries"]
+        placeholder = entries.id.get_storage_size() == 0 or not np.any(entries[: min(len(entries), 100_000)])
+    if placeholder:
+        raise ValueError(
+            f"{h_file} is a zero placeholder (overlap-only conversion) and {deeph_dir} has no "
+            f"{DEEPX_HAMILTONIAN0_FILENAME}: there is no Hamiltonian to check the plan on"
+        )
+    return HAMILTONIAN_H
+
+
 def _load_h0_and_s(deeph_dir: Path, require_h0: bool):
     from hamilflow.sparse_hamiltonian.matrix_obj import SparseAOMatrixObj
 
     # H0 first: next to it, hamiltonian.h5 is Delta H = H - H0 (or a zero placeholder), never usable alone
     h_file = deeph_dir / DEEPX_HAMILTONIAN0_FILENAME
-    kind = "H0"
+    kind = HAMILTONIAN_H0
     if not h_file.is_file():
         if require_h0:
             raise FileNotFoundError(
                 f"{deeph_dir} has no {DEEPX_HAMILTONIAN0_FILENAME}, and require_h0 refuses the SCF H"
             )
         h_file = deeph_dir / DEEPX_HAMILTONIAN_FILENAME
-        kind = "H"
+        kind = HAMILTONIAN_H
     h_obj = SparseAOMatrixObj(deeph_dir, matrix_file_path=h_file, matrix_type="hamiltonian")
     if h_obj.spinful:
         raise NotImplementedError(f"{deeph_dir} is spinful, which the projection (and this check) does not support")
@@ -431,6 +470,40 @@ def _load_h0_and_s(deeph_dir: Path, require_h0: bool):
     return h_obj, s_obj, h_file, kind
 
 
+def _check_shell_energies(
+    h_obj, s_obj, k, rm, shells, free_atom_levels, deeph_dir
+) -> list[dict[str, Any]]:
+    """On-site energy of every removed shell (each atom) at ``k`` against its free-atom level; raise if off."""
+    if free_atom_levels is None or not rm:
+        return []
+    Hk = h_obj._dense_k(k)
+    Sk = s_obj._dense_k(k)
+    out = []
+    bad = []
+    for (el, sel), atoms_rows in sorted(shells.items()):
+        if (el, sel) not in free_atom_levels:
+            continue
+        level, depth = free_atom_levels[(el, sel)]
+        threshold = max(SHELL_ENERGY_TOLERANCE_EV, SHELL_ENERGY_TOLERANCE_FRACTION * depth)
+        energies = []
+        for rows in atoms_rows:
+            g = [rm[r] for r in rows]
+            energies.append(float(np.mean(scipy.linalg.eigh(Hk[np.ix_(g, g)], Sk[np.ix_(g, g)], eigvals_only=True))))
+        diff = max(energies, key=lambda e: abs(e - level)) - level
+        entry = {"element": el, "shell": sel, "free_atom_energy_eV": level, "onsite_energy_eV": diff + level,
+                 "difference_eV": diff, "threshold_eV": threshold, "ok": abs(diff) <= threshold}
+        out.append(entry)
+        if not entry["ok"]:
+            bad.append(f"{el} {sel}: on-site {diff + level:.2f} eV vs free atom {level:.2f} eV")
+    if bad:
+        raise ValueError(
+            f"{deeph_dir}: the removed shells' on-site energies do not match their free-atom levels ({'; '.join(bad)}). "
+            "Either the Hamiltonian is not H (e.g. hamiltonian.h5 is Delta H = H - H0 and hamiltonian0.h5 is missing), "
+            "or the selectors do not point at the shells (basis-indices.out of another basis)."
+        )
+    return out
+
+
 def check_removal_plan(
     deeph_dir: str | Path,
     removal_plan: RemovalPlanLike,
@@ -439,6 +512,7 @@ def check_removal_plan(
     n_kpoints: int = DEFAULT_N_KPOINTS,
     kpoints: Sequence[Sequence[float]] | None = None,
     require_h0: bool = False,
+    free_atom_levels: Mapping[tuple[str, str], tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
     """
     Compare the bands of the Schur-reduced H0 with the full ones, for one converted structure.
@@ -447,7 +521,7 @@ def check_removal_plan(
     Delta H = H - H0 or a zero placeholder, and is not used); otherwise ``hamiltonian.h5``, the SCF H (or the H0 of
     an ``output_rs_matrices_stop`` run converted as is). An all-zero ``hamiltonian.h5`` (the placeholder of an
     overlap-only conversion) is refused. ``require_h0=True`` refuses the SCF fallback. The result says which was
-    used (``hamiltonian``: ``"H0"`` or ``"H"``). Core levels barely change in the SCF, so either works; errors on
+    used (``hamiltonian``: ``HAMILTONIAN_H0`` or ``HAMILTONIAN_H``). Core levels barely change in the SCF, so either works; errors on
     H0 tend to be larger than on the SCF H (about 2x for MoS2 with the Mo 4s/4p removed).
 
     Window: the occupied bands that survive the removal (``ceil(occupation / 2)`` minus the removed orbitals)
@@ -461,6 +535,12 @@ def check_removal_plan(
     Per removed shell (element and selector), the coupling estimate is the largest, over the atoms and k-points,
     of ||W_shell||^2 / (E_window - e_shell) in eV, with W = H_rk - H_rr S_rr^-1 S_rk, e_shell the mean of the
     shell's (H, S) on-site eigenvalues and E_window the mean full energy of the window.
+
+    ``free_atom_levels``: ``{(element, selector): (free-atom energy, depth below the HOMO)}`` (eV) of the removed
+    shells. At the first k-point, every removed shell's on-site energy must then be within
+    max(``SHELL_ENERGY_TOLERANCE_EV``, ``SHELL_ENERGY_TOLERANCE_FRACTION`` x depth) of it, else ``ValueError``
+    (wrong Hamiltonian, e.g. a Delta H without its H0, or wrong selectors); the comparison is in
+    ``shell_energy_check``.
     """
     deeph_dir = Path(deeph_dir)
     h_obj, s_obj, h_file, h_kind = _load_h0_and_s(deeph_dir, require_h0)
@@ -497,6 +577,8 @@ def check_removal_plan(
             shells.setdefault((sh["element"], sh["shell"]), [])
             if rows not in shells[(sh["element"], sh["shell"])]:
                 shells[(sh["element"], sh["shell"])].append(rows)
+
+    shell_check = _check_shell_energies(h_obj, s_obj, ks[0], rm, shells, free_atom_levels, deeph_dir)
 
     max_err = 0.0
     max_diff = -math.inf
@@ -563,7 +645,7 @@ def check_removal_plan(
     passed = failure is None and max_err <= tolerance_meV
     return {
         "deeph_dir": str(deeph_dir),
-        "hamiltonian": h_kind,  # "H0" (hamiltonian0.h5) or "H" (hamiltonian.h5, the SCF Hamiltonian)
+        "hamiltonian": h_kind,  # HAMILTONIAN_H0 or HAMILTONIAN_H
         "hamiltonian_file": h_file.name,
         "elements": sorted(set(elements)),
         "n_orbitals": nb,
@@ -580,6 +662,7 @@ def check_removal_plan(
         "s_rr_min_eigenvalue": None if s_rr_min == math.inf else s_rr_min,
         "passed": passed,
         "failure": failure,
+        "shell_energy_check": shell_check,
         "kpoints": per_k,
         "shell_coupling_eV": [
             {"element": el, "shell": sel, "coupling_eV": coupling[(el, sel)], "energy_eV": shell_energy.get((el, sel))}
@@ -693,25 +776,28 @@ def auto_removal_plan(
     iterations: list[dict[str, Any]] = []
     while True:
         payload = removal_plan_payload(removed)
+        free_atom_levels = {(c.element, c.selector): (c.energy_eV, c.depth_eV) for cands in removed.values()
+                            for c in cands}
         checks = {
             name: check_removal_plan(
                 deeph_dir, payload, tolerance_meV=tolerance_meV, window_factor=window_factor,
-                n_kpoints=n_kpoints, kpoints=kpoints, require_h0=require_h0,
+                n_kpoints=n_kpoints, kpoints=kpoints, require_h0=require_h0, free_atom_levels=free_atom_levels,
             )
             for name, _, deeph_dir in inputs
         }
         iteration: dict[str, Any] = {
             "plan": {el: [c.selector for c in cands] for el, cands in removed.items()},
             "max_abs_error_meV": {name: c["max_abs_error_meV"] for name, c in checks.items()},
+            "failures": {name: c["failure"] for name, c in checks.items() if c["failure"]},
             "checks": checks,
         }
         iterations.append(iteration)
         failing = [name for name, c in checks.items() if not c["passed"]]
-        logger.info(
-            f"[auto plan] iteration {len(iterations)}: "
-            + ", ".join(f"{name} {c['max_abs_error_meV']:.2f} meV{'' if c['passed'] else ' FAIL'}"
-                        for name, c in checks.items())
-        )
+        logger.info(f"[auto plan] iteration {len(iterations)}: " + ", ".join(
+            f"{name} FAIL ({c['failure']})" if c["failure"]
+            else f"{name} {c['max_abs_error_meV']:.2f} meV{'' if c['passed'] else ' FAIL'}"
+            for name, c in checks.items()
+        ))
         if not failing:
             break
         options = []
@@ -763,6 +849,8 @@ def auto_removal_plan(
         "kpoints": None if kpoints is None else [list(map(float, k)) for k in kpoints],
         "representatives": [{"name": n, "aims_dir": str(a), "deeph_dir": str(d), "elements": structure_elements[n],
                              "hamiltonian": iterations[0]["checks"][n]["hamiltonian"]} for n, a, d in inputs],
+        # on-site energies of the proposed shells against their free-atom levels (first iteration)
+        "shell_energy_check": {n: iterations[0]["checks"][n]["shell_energy_check"] for n, _, _ in inputs},
         "basis_source": source,
         "candidates": [c.to_dict() for c in table],
         "basis_shells": {el: [asdict(s) for s in shells] for el, shells in sorted(basis.items())},

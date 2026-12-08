@@ -367,7 +367,7 @@ def test_h0_run_gives_delta_h_and_h0_that_add_up_to_h_at_every_stage(tmp_path, m
 # --- automatic stage-1 removal plan ------------------------------------------------------------------------------
 
 
-def build_auto_plan_pipeline(root: Path, case: PipelineCase, overlap_only: bool):
+def build_auto_plan_pipeline(root: Path, case: PipelineCase, overlap_only: bool, keep_h0: bool = True):
     from hamilflow.dft_workflows import (
         AutoRemovalPlanConfig,
         ConvertAimsToDeephConfig,
@@ -393,14 +393,17 @@ def build_auto_plan_pipeline(root: Path, case: PipelineCase, overlap_only: bool)
         "aims_to_deeph_config": ConvertAimsToDeephConfig(output_dir=root / "deeph_full"),
     }
     if overlap_only:
-        return GenerateOvlOnlyAimsToProjectedDeephData(projection_config=schur, **common).make()
+        return GenerateOvlOnlyAimsToProjectedDeephData(projection_config=schur, keep_h0=keep_h0, **common).make()
     return GenerateAimsToProjectedDeephData(dft_data_flow=GenerateAimsDFTData(**common), projection_config=schur).make()
 
 
 @pytest.mark.slow
 @pytest.mark.integration
-@pytest.mark.parametrize("overlap_only", [False, True], ids=["scf", "overlap_only"])
-def test_auto_removal_plan_pipeline(tmp_path, monkeypatch, overlap_only):
+@pytest.mark.parametrize(
+    ("overlap_only", "keep_h0"), [(False, True), (True, True), (True, False)],
+    ids=["scf", "overlap_only", "overlap_only_without_h0"],
+)
+def test_auto_removal_plan_pipeline(tmp_path, monkeypatch, overlap_only, keep_h0):
     """
     Mocked FHI-aims: the flow makes the C 1s plan (light C: the hydrogenic 2s comes before the atomic 2s, the
     atomic 1s is the first s) from the representative's own conversion and projects with it.
@@ -416,7 +419,7 @@ def test_auto_removal_plan_pipeline(tmp_path, monkeypatch, overlap_only):
     monkeypatch.setattr(atomate2.aims.jobs.base, "run_aims", fake)
     (tmp_path / "jobs").mkdir()
     responses = run_locally(
-        build_auto_plan_pipeline(tmp_path, CASE, overlap_only), root_dir=tmp_path / "jobs", create_folders=True,
+        build_auto_plan_pipeline(tmp_path, CASE, overlap_only, keep_h0), root_dir=tmp_path / "jobs", create_folders=True,
         ensure_success=True,
     )
 
@@ -429,10 +432,16 @@ def test_auto_removal_plan_pipeline(tmp_path, monkeypatch, overlap_only):
     outputs = [r[1].output for r in responses.values() if isinstance(r[1].output, dict) and "removal_plan" in r[1].output]
     assert len(outputs) == 1 and outputs[0]["removal_plan"] == plan
 
-    # no extra run: the check uses the conversion's H0 (overlap-only, keep_h0) or else its SCF H
+    # no extra FHI-aims run: the check uses the conversion's H0 (overlap-only, keep_h0) or else its SCF H; without
+    # keep_h0 the representative's run is converted once more, keeping H0, under auto_plan/deeph_h0
     assert not (tmp_path / "auto_plan" / "aims_h0").exists()
-    assert report["representatives"][0]["hamiltonian"] == ("H0" if overlap_only else "H")
-    assert (tmp_path / "deeph_full" / STRUCTURE / DEEPX_HAMILTONIAN0_FILENAME).exists() is overlap_only
+    reconverted = overlap_only and not keep_h0
+    assert report["representatives"][0]["hamiltonian"].startswith("H0" if overlap_only else "H (")
+    assert report["representatives"][0]["deeph_dir"].endswith(f"{'deeph_h0' if reconverted else 'deeph_full'}/{STRUCTURE}")
+    assert (tmp_path / "deeph_full" / STRUCTURE / DEEPX_HAMILTONIAN0_FILENAME).exists() is (overlap_only and keep_h0)
+    assert (tmp_path / "auto_plan" / "deeph_h0" / STRUCTURE / DEEPX_HAMILTONIAN0_FILENAME).exists() is reconverted
+    if reconverted:  # the flow's own conversion is still a zero placeholder
+        assert not _entries(tmp_path / "deeph_full" / STRUCTURE / DEEPX_HAMILTONIAN_FILENAME).any()
 
     full_map = read_info(tmp_path / "deeph_full" / STRUCTURE)["elements_orbital_map"]
     projected = read_info(tmp_path / "deeph_projected_schur" / STRUCTURE)

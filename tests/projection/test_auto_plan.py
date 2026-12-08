@@ -8,6 +8,7 @@ Mo1S2-like structure of conftest.py, with fake FHI-aims files describing its bas
 
 import gzip
 import json
+import math
 import shutil
 from pathlib import Path
 
@@ -16,6 +17,8 @@ import pytest
 
 from hamilflow._constants import DEEPX_HAMILTONIAN0_FILENAME
 from hamilflow.projection.auto_plan import (
+    HAMILTONIAN_H,
+    HAMILTONIAN_H0,
     PLAN_FILENAME,
     REPORT_FILENAME,
     TIER_CUTOFFS_EV,
@@ -30,6 +33,7 @@ from hamilflow.projection.auto_plan import (
     removal_plan_payload,
     resolve_tier_cutoff,
     select_representatives,
+    usable_hamiltonian,
 )
 from hamilflow.projection.io import zero_h5_entries
 from hamilflow.projection.removal import coerce_removal_plan, resolve_indices_from_rules
@@ -226,6 +230,30 @@ def test_representatives_override_must_cover_every_element():
 # --- check and loop on the synthetic structure --------------------------------------------------------------------
 
 MO_CORE_PLAN = {"rules": [{"target_elements": ["Mo"], "remove_shells": ["1s"]}]}
+CORE_LEVEL = -20000.0
+S_CORE_LEVEL = -30000.0
+MO_S, S_S = [0], [4, 5]  # orbital indices: Mo s, and the s of both S atoms
+
+
+def deep_coupled(structure, orbitals, level, scale=300.0, occupation=None):
+    """
+    Rewrite the structure's hamiltonian.h5 so that ``orbitals`` sit at ``level`` (on site, R = 0) and couple to
+    everything else ``scale`` times more strongly than in the random fixture (rows and columns scaled alike, so
+    H(-R) = H(R)^dagger still holds): a deep but coupled "core" shell.
+    """
+    H = structure.H_R.copy()
+    diagonal = H[:, orbitals, orbitals].copy()
+    H[:, orbitals, :] *= scale
+    H[:, :, orbitals] *= scale
+    H[:, orbitals, orbitals] = diagonal
+    i0 = int(np.nonzero((structure.Rs == 0).all(axis=1))[0][0])
+    H[i0, orbitals, orbitals] = level
+    structure.write_hamiltonian(H, structure.path / "hamiltonian.h5")
+    if occupation is not None:
+        info = json.loads((structure.path / "info.json").read_text())
+        info["occupation"] = occupation
+        (structure.path / "info.json").write_text(json.dumps(info))
+    return structure
 
 
 def test_check_kpoints_are_gamma_and_points_of_the_grid():
@@ -256,7 +284,7 @@ def test_matching_finds_the_removed_state_when_it_is_not_the_lowest(make_synthet
 
 
 def test_a_coupled_shell_fails(make_synthetic_structure):
-    structure = make_synthetic_structure()
+    structure = deep_coupled(make_synthetic_structure(), MO_S, CORE_LEVEL)
     check = check_removal_plan(structure.path, MO_CORE_PLAN, kpoints=[[0, 0, 0], [0.5, 0.25, 0]])
     assert not check["passed"]
     assert check["max_abs_error_meV"] > 10
@@ -276,7 +304,7 @@ def test_check_uses_h0_first_then_the_scf_h_and_never_a_placeholder(make_synthet
     structure = make_synthetic_structure(core_level=-20000.0)
     # no H0: the SCF H in hamiltonian.h5
     check = check_removal_plan(structure.path, MO_CORE_PLAN)
-    assert (check["hamiltonian"], check["hamiltonian_file"]) == ("H", "hamiltonian.h5")
+    assert (check["hamiltonian"], check["hamiltonian_file"]) == (HAMILTONIAN_H, "hamiltonian.h5")
     with pytest.raises(FileNotFoundError, match="hamiltonian0.h5"):
         check_removal_plan(structure.path, MO_CORE_PLAN, require_h0=True)
 
@@ -284,12 +312,12 @@ def test_check_uses_h0_first_then_the_scf_h_and_never_a_placeholder(make_synthet
     structure.write_hamiltonian(structure.H_R, structure.path / DEEPX_HAMILTONIAN0_FILENAME)
     structure.write_hamiltonian(structure.perturbation(), structure.path / "hamiltonian.h5")
     check = check_removal_plan(structure.path, MO_CORE_PLAN)
-    assert (check["hamiltonian"], check["hamiltonian_file"]) == ("H0", DEEPX_HAMILTONIAN0_FILENAME)
+    assert (check["hamiltonian"], check["hamiltonian_file"]) == (HAMILTONIAN_H0, DEEPX_HAMILTONIAN0_FILENAME)
     assert check["passed"] and check["max_abs_error_meV"] < 1e-6
 
     # an overlap-only conversion: H0 next to a zero placeholder; without H0 the placeholder is refused
     zero_h5_entries(structure.path / "hamiltonian.h5")
-    assert check_removal_plan(structure.path, MO_CORE_PLAN, require_h0=True)["hamiltonian"] == "H0"
+    assert check_removal_plan(structure.path, MO_CORE_PLAN, require_h0=True)["hamiltonian"] == HAMILTONIAN_H0
     (structure.path / DEEPX_HAMILTONIAN0_FILENAME).unlink()
     with pytest.raises(ValueError, match="all zeros"):
         check_removal_plan(structure.path, MO_CORE_PLAN)
@@ -318,7 +346,7 @@ def test_auto_plan_keeps_a_decoupled_core_and_writes_plan_and_report(make_synthe
 
 
 def test_auto_plan_drops_a_coupled_shell(make_synthetic_structure, tmp_path, fake_aims_run):
-    structure = make_synthetic_structure()
+    structure = deep_coupled(make_synthetic_structure(), MO_S, CORE_LEVEL)
     result = auto_removal_plan([("s", fake_aims_run(tmp_path / "aims"), structure.path)], tier="core")
     assert result.removal_plan["rules"] == []
     first, last = result.report["iterations"]
@@ -329,7 +357,7 @@ def test_auto_plan_drops_a_coupled_shell(make_synthetic_structure, tmp_path, fak
 
 
 def test_a_looser_tolerance_keeps_the_coupled_shell(make_synthetic_structure, tmp_path, fake_aims_run):
-    structure = make_synthetic_structure()
+    structure = deep_coupled(make_synthetic_structure(), MO_S, CORE_LEVEL)
     result = auto_removal_plan([("s", fake_aims_run(tmp_path / "aims"), structure.path)], tolerance_meV=1e9)
     assert result.report["final"] == {"Mo": ["1s"]}
 
@@ -348,3 +376,118 @@ def test_auto_plan_refuses_different_bases_of_an_element(make_synthetic_structur
     (other / "basis-indices.out").write_text(text.replace("1 atomic     1   1   0   0", "1 hydro      1   1   0   0"))
     with pytest.raises(ValueError, match="the basis of Mo differs"):
         auto_removal_plan([("a", fake_aims_run(tmp_path / "aims_a"), first.path), ("b", other, second.path)])
+
+
+# --- round 2: drop ranking, S_rr guard, odd electron count, on-site sanity check ---------------------------------
+
+TWO_CORES_AIMS_OUT = """
+  Species: Mo
+
+  List of occupied orbitals and eigenvalues:
+    n    l              occ      energy [Ha]    energy [eV]
+    1    0           2.0000      -735.000000    -20000.0000
+    2    1           2.0000        -0.183750        -5.0000
+
+
+  Species: S
+
+  List of occupied orbitals and eigenvalues:
+    n    l              occ      energy [Ha]    energy [eV]
+    1    0           2.0000     -1102.500000    -30000.0000
+    2    1           1.0000        -0.183750        -5.0000
+
+"""
+
+
+def test_drop_follows_the_coupling_not_the_depth(make_synthetic_structure, tmp_path, fake_aims_run):
+    """
+    Mo 1s (decoupled) is the shallower removed shell, S 1s (deeper, strongly coupled) the one with the largest W:
+    the rule drops S 1s, where dropping the shallowest shell would have dropped Mo 1s.
+    """
+    structure = make_synthetic_structure(core_level=CORE_LEVEL)
+    deep_coupled(structure, S_S, S_CORE_LEVEL, occupation=8)
+    aims = fake_aims_run(tmp_path / "aims")
+    (aims / "aims.out").write_text(TWO_CORES_AIMS_OUT)
+    result = auto_removal_plan([("s", aims, structure.path)], tier="core")
+    report = result.report
+    assert report["proposed"] == {"Mo": ["1s"], "S": ["1s"]}
+    first = report["iterations"][0]
+    options = {o["element"]: o for o in first["dropped"]["options"]}
+    assert options["S"]["coupling_eV"] > options["Mo"]["coupling_eV"]
+    depths = {c["element"]: c["depth_eV"] for c in report["candidates"] if c["removed"]}
+    assert depths["Mo"] < depths["S"]
+    assert first["dropped"]["element"] == "S"
+    assert report["final"] == {"Mo": ["1s"]}
+    assert report["iterations"][-1]["checks"]["s"]["max_abs_error_meV"] < 1e-6
+
+
+def test_s_rr_guard_fails_the_check_and_says_why(make_synthetic_structure, tmp_path, fake_aims_run, monkeypatch,
+                                               caplog):
+    from hamilflow.projection import auto_plan
+
+    structure = make_synthetic_structure(core_level=CORE_LEVEL)
+    monkeypatch.setattr(auto_plan, "MIN_S_RR_EIGENVALUE", 10.0)  # every S_rr is "ill-conditioned"
+    check = check_removal_plan(structure.path, MO_CORE_PLAN)
+    assert not check["passed"] and "S_rr has an eigenvalue" in check["failure"]
+    with caplog.at_level("INFO", logger="hamilflow.projection.auto_plan"):
+        result = auto_removal_plan([("s", fake_aims_run(tmp_path / "aims"), structure.path)])
+    first = result.report["iterations"][0]
+    assert "S_rr" in first["failures"]["s"] and first["dropped"]["shell"] == "1s"
+    assert result.report["final"] == {}
+    assert "s FAIL (S_rr has an eigenvalue" in caplog.text
+
+
+@pytest.mark.parametrize(("occupation", "n_window"), [(5, 4), (7, 5), (6.5, 5)])
+def test_window_rounds_an_odd_electron_count_up(make_synthetic_structure, occupation, n_window):
+    structure = make_synthetic_structure(core_level=CORE_LEVEL)
+    info = json.loads((structure.path / "info.json").read_text())
+    info["occupation"] = occupation
+    (structure.path / "info.json").write_text(json.dumps(info))
+    check = check_removal_plan(structure.path, MO_CORE_PLAN)
+    # ceil(occupation / 2) occupied bands, 1 removed, as many conduction bands, at most the 5 kept orbitals
+    assert check["n_occupied_bands"] == math.ceil(occupation / 2)
+    assert check["n_window"] == n_window
+
+
+def test_delta_h_without_h0_is_refused_by_the_on_site_check(make_synthetic_structure, tmp_path, fake_aims_run):
+    """A Delta H converted without its hamiltonian0.h5: the Mo 1s on-site energy is far from its free-atom level."""
+    structure = make_synthetic_structure(core_level=CORE_LEVEL)
+    structure.write_hamiltonian(structure.perturbation(), structure.path / "hamiltonian.h5")
+    with pytest.raises(ValueError, match="Delta H"):
+        auto_removal_plan([("s", fake_aims_run(tmp_path / "aims"), structure.path)])
+
+
+def test_on_site_check_is_reported(make_synthetic_structure, tmp_path, fake_aims_run):
+    structure = make_synthetic_structure(core_level=CORE_LEVEL)
+    report = auto_removal_plan([("s", fake_aims_run(tmp_path / "aims"), structure.path)]).report
+    (entry,) = report["shell_energy_check"]["s"]
+    assert entry["element"] == "Mo" and entry["shell"] == "1s" and entry["ok"]
+    assert entry["difference_eV"] == pytest.approx(0.0, abs=1e-6)
+    assert entry["threshold_eV"] == pytest.approx(0.1 * 19995.0)
+
+
+def test_usable_hamiltonian_without_loading(make_synthetic_structure):
+    structure = make_synthetic_structure(core_level=CORE_LEVEL)
+    assert usable_hamiltonian(structure.path) == HAMILTONIAN_H
+    zero_h5_entries(structure.path / "hamiltonian.h5")
+    with pytest.raises(ValueError, match="zero placeholder"):
+        usable_hamiltonian(structure.path)
+    structure.write_hamiltonian(structure.H_R, structure.path / DEEPX_HAMILTONIAN0_FILENAME)
+    assert usable_hamiltonian(structure.path) == HAMILTONIAN_H0
+
+
+BENCHMARK = Path.home() / "Desktop/work/DeepH/projections_benchmark/h0_delta"
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not (BENCHMARK / "deeph_h0" / "MoS2").is_dir(), reason="projections_benchmark not available")
+def test_benchmark_mos2_h0(tmp_path):
+    """The real MoS2 H0 (tight basis): "core" keeps the Mo 4s/4p, "semicore" drops the Mo 4p after the check."""
+    rep = [("MoS2", BENCHMARK / "aims_h0" / "MoS2", BENCHMARK / "deeph_h0" / "MoS2")]
+    core = auto_removal_plan(rep, tier="core").report
+    assert {el: sorted(v) for el, v in core["final"].items()} == {el: sorted(CORE_ONLY[el]) for el in ("Mo", "S")}
+    assert core["iterations"][0]["max_abs_error_meV"]["MoS2"] < 1.0
+    semicore = auto_removal_plan(rep, tier="semicore").report
+    first = semicore["iterations"][0]
+    assert first["max_abs_error_meV"]["MoS2"] > 10 and first["dropped"]["level"] == "4p"
+    assert semicore["iterations"][-1]["max_abs_error_meV"]["MoS2"] < 10

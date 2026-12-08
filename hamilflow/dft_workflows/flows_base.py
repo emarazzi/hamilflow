@@ -32,6 +32,7 @@ from ..projection.auto_plan import (
     DEFAULT_WINDOW_FACTOR,
     resolve_tier_cutoff,
     select_representatives,
+    usable_hamiltonian,
 )
 from ..projection.models import ReductionMode, RemovalPlanLike
 from .aims_makers import OvlOnlyAimsMaker
@@ -127,12 +128,10 @@ class AutoRemovalPlanConfig:
     - checks the plan on the Hamiltonian the representatives' conversions already have: H0
       (``hamiltonian0.h5``, then ``hamiltonian.h5`` is Delta H and is not used) if present, else the SCF H in
       ``hamiltonian.h5``. A zero ``hamiltonian.h5`` placeholder (overlap-only runs with ``keep_h0=False``) is
-      never used: only then are the representatives run once more, stopping before the SCF
-      (``output_rs_matrices_stop``, patched FHI-aims, the flow's settings and k-points otherwise), collected in
-      ``output_root/aims_h0`` and converted (H0 kept as ``hamiltonian0.h5``) in ``output_root/deeph_h0``; jobs
-      ``aims_static_h0_<name>``, ``collect_h0_<name>``, ``convert_h0_<name>``. Otherwise no extra run is made:
-      the plan job waits for the representatives' own conversions (SCF runs, collected runs, overlap-only
-      runs with ``keep_h0=True``);
+      never used: only then (overlap-only runs with ``keep_h0=False``) are the representatives' runs, which
+      stopped before the SCF so their raw Hamiltonian is H0, converted once more keeping it as
+      ``hamiltonian0.h5``, in ``output_root/deeph_h0`` (jobs ``convert_h0_<name>``, after the structure's own
+      conversion). FHI-aims never runs again: the plan job waits for the representatives' conversions;
     - runs one job, ``projection_schur_auto_removal_plan`` (so ``set_run_config(name_filter="projection_schur")``
       gives it the projection's worker and resources), that proposes the plan from the free-atom levels in
       ``aims.out``, checks it on H0 and drops shells until the check passes. It writes
@@ -175,6 +174,7 @@ class AutoRemovalPlanConfig:
             raise ValueError(f"window_factor must be >= 0, got {self.window_factor}")
         if int(self.n_kpoints) < 1:
             raise ValueError(f"n_kpoints must be at least 1, got {self.n_kpoints}")
+        object.__setattr__(self, "n_kpoints", int(self.n_kpoints))
         if self.kpoints is not None:
             kpoints = tuple(tuple(float(x) for x in k) for k in self.kpoints)
             if not kpoints or any(len(k) != 3 for k in kpoints):
@@ -306,7 +306,7 @@ def _auto_plan_sub_flow(
     jobs: list[Job] | None = None,
 ) -> tuple[Flow, Any]:
     """
-    The ``auto_removal_plan`` sub-flow: ``jobs`` (extra H0-only runs, if any) and the plan job, which takes the
+    The ``auto_removal_plan`` sub-flow: ``jobs`` (extra H0 conversions, if any) and the plan job, which takes the
     representatives' conversion outputs (or equivalent dicts). Returns it and the reference to the plan payload.
     """
     plan_job = make_auto_removal_plan(
@@ -374,12 +374,18 @@ def _deeph_root_auto_plan_flow(
             f"AutoRemovalPlanConfig.aims_run_dirs has FHI-aims runs for {with_runs}, which do not contain "
             f"{missing}: add the run folders of structures containing them"
         )
+    if auto.representatives is not None:
+        no_run = [n for n in auto.representatives if n in elements and n not in run_dirs]
+        if no_run:
+            raise ValueError(f"representatives {no_run} have no FHI-aims run folder in aims_run_dirs")
     representatives = select_representatives(
         {n: elements[n] for n in with_runs}, sizes, override=auto.representatives
     )
     for name in representatives:
-        if name not in run_dirs:
-            raise ValueError(f"representative {name!r} has no FHI-aims run folder in aims_run_dirs")
+        try:
+            usable_hamiltonian(deeph_inputs_root / name)
+        except ValueError as err:
+            raise ValueError(f"representative {name!r}: {err}") from None
         for needed in ("aims.out", "basis-indices.out", "geometry.in"):
             if not any((run_dirs[name] / f).is_file() for f in (needed, f"{needed}.gz")):
                 raise ValueError(f"{run_dirs[name]} (run of representative {name!r}) has no {needed}")

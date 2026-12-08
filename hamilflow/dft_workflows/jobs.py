@@ -232,6 +232,7 @@ def convert_aims_to_deeph_structure(
     keep_h0: bool = False,
     collection_output: dict[str, str] | None = None,
     minus_H0: bool = False,
+    upstream_output: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Convert one collected AIMS run directory into DeepH format.
@@ -262,8 +263,13 @@ def convert_aims_to_deeph_structure(
     ``collection_output`` is the output of this structure's ``collect_aims_output``
     job. It makes this job wait for that collection only (not for other
     structures) and overrides ``input_root``.
+
+    ``upstream_output``: a dependency-only payload, e.g. the output of another
+    conversion of the same run folder, which must finish first (both unzip and
+    re-zip the raw files of the folder).
     """
     with job_logging():
+        _ = upstream_output  # dependency token only
         if minus_H0:
             raise ValueError(
                 "minus_H0 is no longer supported: on its own it subtracted H0 and threw it away. Use h0='auto' "

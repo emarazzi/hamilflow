@@ -14,7 +14,6 @@ __all__ = [
     "GenerateTwoStepProjectedDeephInputs",
 ]
 
-from atomate2.aims.jobs.core import StaticMaker
 from jobflow.core.flow import Flow
 from jobflow.core.job import Job
 from pymatgen.core import Structure
@@ -35,6 +34,7 @@ from .flows_base import (
     resolve_projection_removal_plan,
 )
 from .jobs import (
+    convert_aims_to_deeph_structure,
     run_projection_for_structure,
     set_projection_job_name,
 )
@@ -56,13 +56,6 @@ def _structure_elements(source: Structure | Path) -> tuple[list[str], int]:
     return sorted(set(symbols)), len(symbols)
 
 
-def _insert_h0_in_job_name(job: Job) -> None:
-    for prefix in ("aims_static_", "collect_", "convert_"):
-        if job.name is not None and job.name.startswith(prefix):
-            job.name = f"{prefix}h0_{job.name[len(prefix):]}"
-            return
-
-
 @dataclass
 class GenerateAimsToProjectedDeephData:
     """
@@ -81,8 +74,10 @@ class GenerateAimsToProjectedDeephData:
     ``projection_config.removal_plan``, the stage-1 plan is made by the flow
     (a sub-flow named ``auto_removal_plan``) from the conversions of a few
     representative structures, and every projection also waits for that plan.
-    Extra H0-only runs are made only when those conversions have no usable
-    Hamiltonian (a zero placeholder without H0).
+    When those conversions only have a zero placeholder (overlap-only runs with
+    ``keep_h0=False``), the representatives' runs, which stopped before the SCF,
+    are converted once more keeping their H0 (``convert_h0_<name>``); FHI-aims
+    never runs again.
     """
 
     dft_data_flow: GenerateAimsDFTData
@@ -104,20 +99,6 @@ class GenerateAimsToProjectedDeephData:
             raise ValueError(
                 "AutoRemovalPlanConfig.aims_run_dirs is for the projection-only flows: this flow knows its runs"
             )
-        if self._hamiltonian_is_placeholder():
-            maker = self.dft_data_flow.aims_maker
-            if maker is None:
-                raise ValueError(
-                    "AutoRemovalPlanConfig: the collected runs are converted with a zero Hamiltonian placeholder "
-                    "and no H0 (keep_h0=False), so the plan cannot be checked, and without aims_maker no H0 run "
-                    "can be made: set keep_h0=True"
-                )
-            if not isinstance(maker, (StaticMaker, OvlOnlyAimsMaker)):
-                raise ValueError(
-                    "AutoRemovalPlanConfig runs the representatives once more, stopping before the SCF, with "
-                    "the flow's aims_kwargs: it needs the default StaticMaker (or OvlOnlyAimsMaker), not a "
-                    f"custom {type(maker).__name__}, whose basis settings it cannot reproduce"
-                )
         return auto
 
     def _auto_removal_plan_flow(
@@ -134,51 +115,39 @@ class GenerateAimsToProjectedDeephData:
             {name: size for name, (_, size) in elements_and_sizes.items()},
             override=auto.representatives,
         )
-        sources = dict(projected)
         dft = self.dft_data_flow
         jobs: list[Job] = []
         conversions: list[Any] = []
         if not self._hamiltonian_is_placeholder():
             # The conversions have a usable Hamiltonian: H0 (hamiltonian0.h5) or else the SCF H, which the
-            # check takes in that order. No extra run; the plan waits for the representatives' conversions.
+            # check takes in that order. The plan waits for the representatives' conversions.
             conversions = [dft_by_structure[name]["deeph"] for name in representatives]
         else:
-            # Only zero placeholders: run the representatives once more, with the same settings and k-points,
-            # stopped before the SCF, and keep their Hamiltonian, which is H0, as hamiltonian0.h5.
-            output_root = Path(auto.output_root)
-            h0_kwargs = {k: v for k, v in dft.aims_kwargs.items() if k != "output_rs_matrices_h0"}
-            h0_kwargs.update(DEFAULT_OVL_ONLY_AIMS_KWARGS)
-            h0_dft = GenerateAimsDFTData(
-                structures_path=dft.structures_path,
-                structure_pattern=dft.structure_pattern,
-                structure_file_format=dft.structure_file_format,
-                name=f"{self.name}_h0",
-                aims_kwargs=h0_kwargs,
-                kgrid=dft.kgrid,
-                kpoints_updates=dft.kpoints_updates,
-                user_kpoints_settings=dft.user_kpoints_settings,
-                force_gamma=dft.force_gamma,
-                force_2d=dft.force_2d,
-                force_1d=dft.force_1d,
-                symprec=dft.symprec,
-                kgrid_from_structure=dft.kgrid_from_structure,
-                aims_maker=OvlOnlyAimsMaker(
-                    input_set_generator=StaticSetGenerator(),
-                    run_aims_kwargs=dict(getattr(dft.aims_maker, "run_aims_kwargs", {}) or {}),
-                ),
-                collected_runs_root=output_root / "aims_h0",
-                aims_to_deeph_config=ConvertAimsToDeephConfig(
-                    output_dir=output_root / "deeph_h0", dummy_hamiltonian=True, _keep_h0=True
-                ),
-            )
+            # Zero placeholders (overlap-only runs, keep_h0=False): the runs stopped before the SCF, so their raw
+            # rs_hamiltonian is H0. Convert the representatives' runs once more, keeping it as hamiltonian0.h5,
+            # in a separate root, after the structure's own conversion (both unzip and re-zip the run folder).
+            config = dft.aims_to_deeph_config
+            assert config is not None
             for name in representatives:
-                h0_jobs, h0_outputs = h0_dft.make_structure_jobs(name, sources[name])
-                for h0_job in h0_jobs:
-                    _insert_h0_in_job_name(h0_job)
-                jobs.extend(h0_jobs)
-                conversions.append(h0_outputs["deeph"])
+                own = dft_by_structure[name]
+                h0_job = convert_aims_to_deeph_structure(
+                    structure_name=name,
+                    input_root=dft.collected_runs_root,
+                    output_dir=Path(auto.output_root) / "deeph_h0",
+                    export_rho=False,
+                    export_r=False,
+                    h0=config.h0,
+                    dummy_hamiltonian=True,
+                    keep_h0=True,
+                    collection_output=own["collection"],
+                    upstream_output=own["deeph"],
+                )
+                h0_job.name = f"convert_h0_{name}"
+                jobs.append(h0_job)
+                conversions.append(h0_job.output)
         logger.info(
-            f"{self.name}: automatic removal plan from {representatives}" + (" (H0-only runs)" if jobs else "")
+            f"{self.name}: automatic removal plan from {representatives}"
+            + (" (their runs converted again, keeping H0)" if jobs else "")
         )
         return _auto_plan_sub_flow(auto, representatives, conversions, elements, jobs)
 
@@ -362,11 +331,10 @@ class GenerateOvlOnlyAimsToProjectedDeephData:
 
     An :class:`~hamilflow.dft_workflows.flows_base.AutoRemovalPlanConfig` as
     ``projection_config.removal_plan`` makes the stage-1 plan from these same
-    runs (they are H0 runs) with ``keep_h0=True``: no extra FHI-aims run. With
-    ``keep_h0=False`` their Hamiltonian is a zero placeholder, so the
-    representatives are run once more (H0 only, kept apart in the plan's
-    ``output_root``) when the flow runs from structures; collecting existing
-    runs (``source_run_dirs``) with ``keep_h0=False`` is rejected.
+    runs (they are H0 runs): with ``keep_h0=True`` from their conversions, with
+    ``keep_h0=False`` (zero placeholder) from a second conversion of the
+    representatives' runs that keeps H0 (``convert_h0_<name>``, written under
+    the plan's ``output_root/deeph_h0``). No extra FHI-aims run in either case.
     """
 
     projection_config: ProjectDeephInputsConfig

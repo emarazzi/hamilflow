@@ -110,10 +110,11 @@ inference inputs with FHI-aims.
   vectors per direction; an explicit `kgrid`, `user_kpoints_settings` or
   `kgrid_from_structure` in a projection config is used as given instead, with
   a warning.
-- `aims_to_projected_deeph_auto_plan.py`: the full chain with the Schur
-  removal plan made by the flow (`AutoRemovalPlanConfig`): H0-only runs of a
-  few representative structures, plan proposed from the free-atom levels and
-  checked on H0 (see the main README).
+- `aims_to_projected_deeph_auto_plan.py`: the full chain (SCF runs) with the
+  Schur removal plan made by the flow (`AutoRemovalPlanConfig`): no extra
+  FHI-aims run, the plan is proposed from the free-atom levels of a few
+  representative structures and checked on their SCF Hamiltonian (H0 when
+  the runs write it), after their conversions (see the main README).
 - `removal_plan_schur.json`, `removal_plan_truncate.json`: example removal
   plans for MoS2 (core shells folded out with the Schur complement, then
   high-l polarisation shells truncated). Their `_comment` keys explain the
