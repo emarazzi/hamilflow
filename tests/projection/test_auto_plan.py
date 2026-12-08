@@ -461,8 +461,9 @@ def test_on_site_check_is_reported(make_synthetic_structure, tmp_path, fake_aims
     structure = make_synthetic_structure(core_level=CORE_LEVEL)
     report = auto_removal_plan([("s", fake_aims_run(tmp_path / "aims"), structure.path)]).report
     (entry,) = report["shell_energy_check"]["s"]
-    assert entry["element"] == "Mo" and entry["shell"] == "1s" and entry["ok"]
+    assert entry["element"] == "Mo" and entry["shell"] == "1s" and entry["ok"] and entry["sets_shift"]
     assert entry["difference_eV"] == pytest.approx(0.0, abs=1e-6)
+    assert entry["atom_shift_eV"] == pytest.approx(0.0, abs=1e-6)
     assert entry["threshold_eV"] == pytest.approx(0.1 * 19995.0)
 
 
@@ -491,3 +492,51 @@ def test_benchmark_mos2_h0(tmp_path):
     first = semicore["iterations"][0]
     assert first["max_abs_error_meV"]["MoS2"] > 10 and first["dropped"]["level"] == "4p"
     assert semicore["iterations"][-1]["max_abs_error_meV"]["MoS2"] < 10
+
+
+MO_S_AND_P_PLAN = {"rules": [{"target_elements": ["Mo"], "remove_shells": ["1s", "1p"]}]}
+MO_P = [1, 2, 3]
+
+
+def _set_mo_core_levels(structure, s_level, p_level):
+    """Mo s and p at the given (H, S) energies (H = level x S within each shell, also between the Mo images)."""
+    H = structure.H_R.copy()
+    for orbitals, level in ((MO_S, s_level), (MO_P, p_level)):
+        block = np.ix_(orbitals, orbitals)
+        for iR in range(len(structure.Rs)):
+            H[iR][block] = level * structure.S_R[iR][block]
+    structure.write_hamiltonian(H, structure.path / "hamiltonian.h5")
+    info = json.loads((structure.path / "info.json").read_text())
+    info["occupation"] = 10  # the 4 removed orbitals are occupied
+    (structure.path / "info.json").write_text(json.dumps(info))
+
+
+# free-atom levels (energy, depth below the HOMO) of the two removed Mo shells
+MO_LEVELS = {("Mo", "1s"): (-20000.0, 19995.0), ("Mo", "1p"): (-19000.0, 18995.0)}
+
+
+def test_a_uniform_scf_shift_of_an_atom_passes(make_synthetic_structure):
+    """All removed shells of the atom 8 eV above their free-atom levels (beyond the 5 eV floor): one shift."""
+    structure = make_synthetic_structure()
+    _set_mo_core_levels(structure, -20000.0 + 8.0, -19000.0 + 8.0)
+    check = check_removal_plan(structure.path, MO_S_AND_P_PLAN, free_atom_levels=MO_LEVELS)
+    deepest, other = check["shell_energy_check"]
+    assert (deepest["shell"], other["shell"]) == ("1s", "1p") and deepest["sets_shift"] and not other["sets_shift"]
+    assert deepest["atom_shift_eV"] == pytest.approx(8.0) == other["atom_shift_eV"]
+    assert other["difference_eV"] == pytest.approx(0.0, abs=1e-6) and other["ok"]
+
+
+def test_swapped_shells_are_refused_after_the_shift(make_synthetic_structure):
+    """Selectors swapped (s and p levels exchanged): the shift (+1000 eV) is within 10 % of the 1s depth, but the
+    other shell is then 2000 eV off."""
+    structure = make_synthetic_structure()
+    _set_mo_core_levels(structure, -19000.0, -20000.0)
+    with pytest.raises(ValueError, match=r"Mo 1p: .*after the atom's shift -2000.00 eV"):
+        check_removal_plan(structure.path, MO_S_AND_P_PLAN, free_atom_levels=MO_LEVELS)
+
+
+def test_delta_h_is_refused_by_the_shift_of_the_deepest_shell(make_synthetic_structure):
+    structure = make_synthetic_structure()
+    _set_mo_core_levels(structure, 0.5, -0.3)  # Delta H: the core levels near 0
+    with pytest.raises(ValueError, match=r"Mo 1s: .*\(shift \+20000.50 eV, limit 1999.50 eV\)"):
+        check_removal_plan(structure.path, MO_S_AND_P_PLAN, free_atom_levels=MO_LEVELS)

@@ -90,9 +90,10 @@ DEFAULT_N_KPOINTS = 4
 # S_rr (the overlap of the removed functions) is inverted by the Schur reduction: refuse a plan whose S_rr has
 # an eigenvalue below this, at any checked k-point.
 MIN_S_RR_EIGENVALUE = 1e-6
-# Sanity check of the Hamiltonian and of the selectors: the on-site (H, S) energy of every removed shell must be
-# within max(SHELL_ENERGY_TOLERANCE_EV, SHELL_ENERGY_TOLERANCE_FRACTION * depth below the HOMO) of its free-atom
-# level. It catches a Delta H = H - H0 converted without its hamiltonian0.h5 (on-site energies near 0, not at the
+# Sanity check of the Hamiltonian and of the selectors, per atom: the on-site (H, S) energy of the deepest removed
+# shell must be within SHELL_ENERGY_TOLERANCE_FRACTION * depth below the HOMO of its free-atom level (that offset is
+# the atom's SCF shift), the other removed shells within max(SHELL_ENERGY_TOLERANCE_EV,
+# SHELL_ENERGY_TOLERANCE_FRACTION * depth) of their level plus the shift. It catches a Delta H = H - H0 converted without its hamiltonian0.h5 (on-site energies near 0, not at the
 # core levels) and selectors pointing at the wrong basis shell.
 SHELL_ENERGY_TOLERANCE_EV = 5.0
 SHELL_ENERGY_TOLERANCE_FRACTION = 0.1
@@ -471,30 +472,50 @@ def _load_h0_and_s(deeph_dir: Path, require_h0: bool):
 
 
 def _check_shell_energies(
-    h_obj, s_obj, k, rm, shells, free_atom_levels, deeph_dir
+    h_obj, s_obj, k, rm, atom_shells, free_atom_levels, deeph_dir
 ) -> list[dict[str, Any]]:
-    """On-site energy of every removed shell (each atom) at ``k`` against its free-atom level; raise if off."""
+    """
+    On-site energies of the removed shells at ``k`` against their free-atom levels, per atom; raise if off.
+
+    The SCF potential shifts all core levels of an atom by about the same amount (several eV in ionic
+    compounds), so the shift is estimated from the atom's deepest removed shell, which only has to be within
+    ``SHELL_ENERGY_TOLERANCE_FRACTION`` x its depth (a Delta H puts it near 0, off by ~ its whole depth). The
+    other removed shells of the atom must then be within max(``SHELL_ENERGY_TOLERANCE_EV``,
+    ``SHELL_ENERGY_TOLERANCE_FRACTION`` x depth) of their level plus that shift (catches swapped selectors).
+    """
     if free_atom_levels is None or not rm:
         return []
     Hk = h_obj._dense_k(k)
     Sk = s_obj._dense_k(k)
     out = []
     bad = []
-    for (el, sel), atoms_rows in sorted(shells.items()):
-        if (el, sel) not in free_atom_levels:
+    for atom_index, atom in sorted(atom_shells.items()):
+        el = atom["element"]
+        known = [(sel, rows) for sel, rows in atom["shells"].items() if (el, sel) in free_atom_levels]
+        if not known:
             continue
-        level, depth = free_atom_levels[(el, sel)]
-        threshold = max(SHELL_ENERGY_TOLERANCE_EV, SHELL_ENERGY_TOLERANCE_FRACTION * depth)
-        energies = []
-        for rows in atoms_rows:
+        known.sort(key=lambda item: free_atom_levels[(el, item[0])][0])  # deepest first
+        shift = None
+        for sel, rows in known:
+            level, depth = free_atom_levels[(el, sel)]
             g = [rm[r] for r in rows]
-            energies.append(float(np.mean(scipy.linalg.eigh(Hk[np.ix_(g, g)], Sk[np.ix_(g, g)], eigvals_only=True))))
-        diff = max(energies, key=lambda e: abs(e - level)) - level
-        entry = {"element": el, "shell": sel, "free_atom_energy_eV": level, "onsite_energy_eV": diff + level,
-                 "difference_eV": diff, "threshold_eV": threshold, "ok": abs(diff) <= threshold}
-        out.append(entry)
-        if not entry["ok"]:
-            bad.append(f"{el} {sel}: on-site {diff + level:.2f} eV vs free atom {level:.2f} eV")
+            onsite = float(np.mean(scipy.linalg.eigh(Hk[np.ix_(g, g)], Sk[np.ix_(g, g)], eigvals_only=True)))
+            deepest = shift is None
+            if deepest:  # the deepest shell: sets the atom's shift
+                shift = onsite - level
+                diff = shift
+                threshold = SHELL_ENERGY_TOLERANCE_FRACTION * depth
+            else:
+                diff = onsite - level - shift
+                threshold = max(SHELL_ENERGY_TOLERANCE_EV, SHELL_ENERGY_TOLERANCE_FRACTION * depth)
+            entry = {"atom_index": atom_index, "element": el, "shell": sel, "free_atom_energy_eV": level,
+                     "onsite_energy_eV": onsite, "atom_shift_eV": shift, "difference_eV": diff,
+                     "threshold_eV": threshold, "sets_shift": deepest, "ok": abs(diff) <= threshold}
+            out.append(entry)
+            if not entry["ok"]:
+                what = "shift" if deepest else "after the atom's shift"
+                bad.append(f"atom {atom_index} {el} {sel}: on-site {onsite:.2f} eV vs free atom {level:.2f} eV "
+                           f"({what} {diff:+.2f} eV, limit {threshold:.2f} eV)")
     if bad:
         raise ValueError(
             f"{deeph_dir}: the removed shells' on-site energies do not match their free-atom levels ({'; '.join(bad)}). "
@@ -537,9 +558,10 @@ def check_removal_plan(
     shell's (H, S) on-site eigenvalues and E_window the mean full energy of the window.
 
     ``free_atom_levels``: ``{(element, selector): (free-atom energy, depth below the HOMO)}`` (eV) of the removed
-    shells. At the first k-point, every removed shell's on-site energy must then be within
-    max(``SHELL_ENERGY_TOLERANCE_EV``, ``SHELL_ENERGY_TOLERANCE_FRACTION`` x depth) of it, else ``ValueError``
-    (wrong Hamiltonian, e.g. a Delta H without its H0, or wrong selectors); the comparison is in
+    shells. At the first k-point the removed shells' on-site energies are then checked per atom (see
+    :func:`_check_shell_energies`: the deepest one within ``SHELL_ENERGY_TOLERANCE_FRACTION`` x depth sets the
+    atom's shift, the others within max(``SHELL_ENERGY_TOLERANCE_EV``, fraction x depth) after it), else
+    ``ValueError`` (wrong Hamiltonian, e.g. a Delta H without its H0, or wrong selectors); the comparison is in
     ``shell_energy_check``.
     """
     deeph_dir = Path(deeph_dir)
@@ -571,14 +593,17 @@ def check_removal_plan(
     # removed shells, by (element, selector), with their positions in rm
     rm_pos = {g: i for i, g in enumerate(rm)}
     shells: dict[tuple[str, str], list[list[int]]] = {}
+    atom_shells: dict[int, dict[str, Any]] = {}  # atom index -> {element, shells: {selector: rows}}
     for rule in plan_meta:
         for sh in rule["resolved"]["resolved_shells"]:
             rows = [rm_pos[g] for g in range(sh["global_index_start"], sh["global_index_stop"])]
+            atom = atom_shells.setdefault(sh["atom_index"], {"element": sh["element"], "shells": {}})
+            atom["shells"][sh["shell"]] = rows
             shells.setdefault((sh["element"], sh["shell"]), [])
             if rows not in shells[(sh["element"], sh["shell"])]:
                 shells[(sh["element"], sh["shell"])].append(rows)
 
-    shell_check = _check_shell_energies(h_obj, s_obj, ks[0], rm, shells, free_atom_levels, deeph_dir)
+    shell_check = _check_shell_energies(h_obj, s_obj, ks[0], rm, atom_shells, free_atom_levels, deeph_dir)
 
     max_err = 0.0
     max_diff = -math.inf
