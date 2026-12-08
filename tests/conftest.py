@@ -218,3 +218,48 @@ def make_synthetic_structure(tmp_path):
         return write_synthetic_structure(tmp_path / name, spinful=spinful, seed=seed, core_level=core_level)
 
     return make
+
+
+# FHI-aims outputs describing the synthetic structure's basis, for the automatic removal plan: Mo (atomic 1s, the
+# core orbital when core_level is set, and a partially filled atomic 2p), S, S (one partially filled atomic 1s each)
+FAKE_AIMS_OUT = """
+  Species: Mo
+
+  List of occupied orbitals and eigenvalues:
+    n    l              occ      energy [Ha]    energy [eV]
+    1    0           2.0000      -735.000000    -20000.0000
+    2    1           2.0000        -0.183750        -5.0000
+
+
+  Species: S
+
+  List of occupied orbitals and eigenvalues:
+    n    l              occ      energy [Ha]    energy [eV]
+    1    0           1.0000        -0.183750        -5.0000
+
+"""
+FAKE_BASIS_INDICES = """
+  fn.   type   at.   n   l   m
+    1 atomic     1   1   0   0
+    2 atomic     1   2   1  -1
+    3 atomic     1   2   1   0
+    4 atomic     1   2   1   1
+    5 atomic     2   1   0   0
+    6 atomic     3   1   0   0
+"""
+FAKE_GEOMETRY = "atom 0.0 0.0 0.0 Mo\natom 0.0 0.0 1.5 S\natom 0.0 0.0 -1.5 S\n"
+
+
+def write_fake_aims_run(path: Path, basis_indices: str = FAKE_BASIS_INDICES) -> Path:
+    """aims.out (free-atom levels), basis-indices.out and geometry.in of the synthetic structure, in ``path``."""
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "aims.out").write_text(FAKE_AIMS_OUT)
+    (path / "basis-indices.out").write_text(basis_indices)
+    (path / "geometry.in").write_text(FAKE_GEOMETRY)
+    return path
+
+
+@pytest.fixture
+def fake_aims_run():
+    """write_fake_aims_run(path, basis_indices=...): a fake FHI-aims run folder for the synthetic structure."""
+    return write_fake_aims_run

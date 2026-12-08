@@ -1,4 +1,5 @@
 __all__ = [
+	"AutoRemovalPlanConfig",
 	"ConvertAimsToDeephConfig",
 	"GenerateAimsDFTData",
 	"GenerateAimsToProjectedDeephData",
@@ -19,6 +20,7 @@ __all__ = [
 ]
 
 from .flows_base import (
+	AutoRemovalPlanConfig,
 	ConvertAimsToDeephConfig,
 	GenerateAimsDFTData,
 	GenerateProjectedDeephInputs,

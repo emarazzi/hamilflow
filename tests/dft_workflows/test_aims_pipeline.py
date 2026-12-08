@@ -362,3 +362,78 @@ def test_h0_run_gives_delta_h_and_h0_that_add_up_to_h_at_every_stage(tmp_path, m
         np.testing.assert_allclose(delta_h + h0_entries, H, atol=atol, err_msg=stage)
         np.testing.assert_allclose(h0_entries, H0_SCALE * H, atol=atol, err_msg=stage)
         np.testing.assert_array_equal(_entries(h0 / DEEPX_OVERLAP_FILENAME), _entries(plain / DEEPX_OVERLAP_FILENAME))
+
+
+# --- automatic stage-1 removal plan ------------------------------------------------------------------------------
+
+
+def build_auto_plan_pipeline(root: Path, case: PipelineCase, overlap_only: bool):
+    from hamilflow.dft_workflows import (
+        AutoRemovalPlanConfig,
+        ConvertAimsToDeephConfig,
+        GenerateAimsDFTData,
+        GenerateAimsToProjectedDeephData,
+        GenerateOvlOnlyAimsToProjectedDeephData,
+        ProjectDeephInputsConfig,
+    )
+
+    schur = ProjectDeephInputsConfig(
+        output_root=root / "deeph_projected_schur",
+        removal_plan=AutoRemovalPlanConfig(output_root=root / "auto_plan", tier="semicore"),
+        reduction_mode="schur",
+        overlap_only=overlap_only,
+        write_dummy_hamiltonian=overlap_only,
+        n_workers=1,
+    )
+    common = {
+        "structures_path": DATA / "structures",
+        "aims_kwargs": case.aims_kwargs(),
+        "kgrid": KGRID,
+        "collected_runs_root": root / "aims_output",
+        "aims_to_deeph_config": ConvertAimsToDeephConfig(output_dir=root / "deeph_full"),
+    }
+    if overlap_only:
+        return GenerateOvlOnlyAimsToProjectedDeephData(projection_config=schur, **common).make()
+    return GenerateAimsToProjectedDeephData(dft_data_flow=GenerateAimsDFTData(**common), projection_config=schur).make()
+
+
+@pytest.mark.slow
+@pytest.mark.integration
+@pytest.mark.parametrize("overlap_only", [False, True], ids=["scf", "overlap_only"])
+def test_auto_removal_plan_pipeline(tmp_path, monkeypatch, overlap_only):
+    """
+    Mocked FHI-aims: the flow makes the C 1s plan (light C: the hydrogenic 2s comes before the atomic 2s, the
+    atomic 1s is the first s) from the representative's own conversion and projects with it.
+    """
+    import atomate2.aims.jobs.base
+    import atomate2.aims.run
+    from jobflow.managers.local import run_locally
+
+    from hamilflow._constants import DEEPX_HAMILTONIAN0_FILENAME
+
+    fake = make_fake_run_aims(CASE)
+    monkeypatch.setattr(atomate2.aims.run, "run_aims", fake)
+    monkeypatch.setattr(atomate2.aims.jobs.base, "run_aims", fake)
+    (tmp_path / "jobs").mkdir()
+    responses = run_locally(
+        build_auto_plan_pipeline(tmp_path, CASE, overlap_only), root_dir=tmp_path / "jobs", create_folders=True,
+        ensure_success=True,
+    )
+
+    plan = json.loads((tmp_path / "auto_plan" / "removal_plan_schur.json").read_text())
+    assert [(rule["target_elements"], rule["remove_shells"]) for rule in plan["rules"]] == [(["C"], ["1s"])]
+    report = json.loads((tmp_path / "auto_plan" / "auto_removal_plan_report.json").read_text())
+    assert [rep["name"] for rep in report["representatives"]] == [STRUCTURE]
+    assert report["final"] == {"C": ["1s"]}
+    assert report["iterations"][-1]["checks"][STRUCTURE]["passed"]
+    outputs = [r[1].output for r in responses.values() if isinstance(r[1].output, dict) and "removal_plan" in r[1].output]
+    assert len(outputs) == 1 and outputs[0]["removal_plan"] == plan
+
+    # no extra run: the check uses the conversion's H0 (overlap-only, keep_h0) or else its SCF H
+    assert not (tmp_path / "auto_plan" / "aims_h0").exists()
+    assert report["representatives"][0]["hamiltonian"] == ("H0" if overlap_only else "H")
+    assert (tmp_path / "deeph_full" / STRUCTURE / DEEPX_HAMILTONIAN0_FILENAME).exists() is overlap_only
+
+    full_map = read_info(tmp_path / "deeph_full" / STRUCTURE)["elements_orbital_map"]
+    projected = read_info(tmp_path / "deeph_projected_schur" / STRUCTURE)
+    assert projected["elements_orbital_map"] == {"C": remove_first_shell(full_map["C"], "1s")}

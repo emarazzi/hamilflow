@@ -47,6 +47,24 @@ jobflow/atomate2 flows that produce DeepH-ready data from FHI-aims, one job per 
 
 `run_projection(ProjectionConfig)` removes orbitals from a DeepH Hamiltonian and overlap with a k-space Schur-complement reduction, following a `RemovalPlan` (JSON, dict or object). The reduction runs on the sparse `hamilflow.sparse_hamiltonian` objects, so it never builds the dense real-space arrays and works on large structures. Overlap-only and dummy-Hamiltonian modes are supported. See [examples/projection/](examples/projection).
 
+#### Automatic stage-1 (Schur) removal plan
+
+Instead of writing `removal_plan_schur.json` by hand, pass `AutoRemovalPlanConfig(output_root=..., tier="core")` as the `removal_plan` of the first projection of a flow. The flow then:
+
+1. picks representative structures among the projected ones: the fewest, smallest cells that together contain every element (or `representatives=[...]`);
+2. proposes, per element, the fully occupied free-atom shells (from `aims.out`) deeper than the tier's cutoff below the free atom's highest occupied level: `"core"` (64 eV) or `"semicore"` (25 eV, also e.g. Mo 4s/4p), or a number in eV. Shells are selected through their *atomic* basis functions (`basis-indices.out`), so the selectors count shells per l in the basis (the tight Mo basis has the ionic 5s before the atomic 5s);
+3. checks the plan on the Hamiltonian the representatives' conversions already have: H0 (`hamiltonian0.h5`; `hamiltonian.h5` is then ΔH and is not used) if present, else the SCF H. It compares the Schur-reduced bands with the full ones over the occupied bands that survive the removal plus as many conduction bands, at Γ and a few points of the projection grid. While a representative's error exceeds `tolerance_meV` (10 meV), it drops the shallowest removed shell of the element with the largest coupling estimate ‖W‖²/ΔE, W = H_rk − H_rr S_rr⁻¹ S_rk, and checks again;
+4. writes `removal_plan_schur.json` (an ordinary plan, reusable elsewhere) and `auto_removal_plan_report.json` (candidates, energies, couplings, the Hamiltonian used, every iteration) in `output_root`, and projects every structure with the plan.
+
+Where the Hamiltonian comes from:
+
+- `GenerateAimsToProjectedDeephData`: the representatives' own SCF runs (or their H0 with `output_rs_matrices_h0`), also with `source_run_dirs`. The plan job waits for their conversions.
+- `GenerateOvlOnlyAimsToProjectedDeephData`: its runs stop before the SCF, so with `keep_h0=True` (default) their H0 is used. With `keep_h0=False` their Hamiltonian is a zero placeholder, which is never used: the representatives are then run once more, H0 only (`aims_static_h0_<name>`, `collect_h0_<name>`, `convert_h0_<name>`, under `output_root`), which needs the structures (not `source_run_dirs`).
+- `GenerateProjectedDeephInputs`, `GenerateTwoStepProjectedDeephInputs` (existing DeepH root): the free-atom levels and basis types are not in a DeepH root, so give `aims_run_dirs` (a folder with one FHI-aims run per structure name, or a `{name: run folder}` mapping); representatives are chosen among the structures with a run.
+- Without a flow: `hamilflow.projection.auto_removal_plan([{"name", "aims_dir", "deeph_dir"}, ...], tier=..., output_dir=...)` writes the plan and report; inspect them, then pass the plan file to any projection (`removal_plan=".../removal_plan_schur.json"`). `check_removal_plan(deeph_dir, plan)` checks any plan.
+
+The plan job is named `projection_schur_auto_removal_plan`, so `set_run_config(name_filter="projection_schur", ...)` gives it the projection's worker. The second (truncation) stage still needs a user plan. On the projections_benchmark structures, `"core"` gives the hand-written core-only plan (≤ 4 meV on H0) and `"semicore"` proposes the hand-written Mo 4s/4p removal, but the H0 check drops Mo 4p (61 meV on the S 3s band, 6 meV without it) at the default tolerance. Errors on H0 are larger than on the SCF Hamiltonian (about 2× for MoS₂). See [examples/dft_workflows/aims_to_projected_deeph_auto_plan.py](examples/dft_workflows/aims_to_projected_deeph_auto_plan.py).
+
 ### Uncertainty quantification — `hamilflow.uncertainty`
 
 Tools that estimate how uncertain an ensemble of DeepH predictions is, both on the Hamiltonian matrices and on the band structures, measured against DFT references. See [examples/uncertainty/](examples/uncertainty).

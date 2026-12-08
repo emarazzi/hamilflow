@@ -1,10 +1,13 @@
+import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast, get_args
 
 __all__ = [
     "DEFAULT_AIMS_KWARGS",
+    "AutoRemovalPlanConfig",
     "ConvertAimsToDeephConfig",
     "GenerateAimsDFTData",
     "GenerateProjectedDeephInputs",
@@ -15,6 +18,7 @@ __all__ = [
 ]
 
 from atomate2.aims.jobs.core import StaticMaker
+from deepx_dock.CONSTANT import DEEPX_INFO_FILENAME
 from jobflow.core.flow import Flow
 from jobflow.core.job import Job
 from jobflow.core.maker import Maker
@@ -22,15 +26,24 @@ from pymatgen.core import Structure
 from pymatgen.core.structure import FileFormats
 from pymatgen.io.aims.sets.core import StaticSetGenerator
 
+from ..projection.auto_plan import (
+    DEFAULT_N_KPOINTS,
+    DEFAULT_TOLERANCE_MEV,
+    DEFAULT_WINDOW_FACTOR,
+    resolve_tier_cutoff,
+    select_representatives,
+)
 from ..projection.models import ReductionMode, RemovalPlanLike
 from .aims_makers import OvlOnlyAimsMaker
 from .jobs import (
+    AUTO_REMOVAL_PLAN_JOB_NAME,
     H0_HDF5_UNSUPPORTED,
     H0Mode,
     build_aims_dft_job,
     collect_aims_output,
     convert_aims_to_deeph_structure,
     kgrid_from_properties,
+    make_auto_removal_plan,
     resolve_structure_removal_plan,
     run_projection_for_structure,
     set_projection_job_name,
@@ -101,6 +114,84 @@ class ProjectionRemovalPlanConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class AutoRemovalPlanConfig:
+    """
+    Make the stage-1 (Schur) removal plan automatically instead of reading a user-written one.
+
+    Pass it as ``ProjectDeephInputsConfig.removal_plan`` of the first (Schur) projection of
+    ``GenerateAimsToProjectedDeephData`` or ``GenerateOvlOnlyAimsToProjectedDeephData``; see
+    :mod:`hamilflow.projection.auto_plan` for the method. The flow then
+
+    - picks representative structures among the projected ones: the fewest, smallest cells (atom count) that
+      together contain every element, or ``representatives`` (structure names) when given;
+    - checks the plan on the Hamiltonian the representatives' conversions already have: H0
+      (``hamiltonian0.h5``, then ``hamiltonian.h5`` is Delta H and is not used) if present, else the SCF H in
+      ``hamiltonian.h5``. A zero ``hamiltonian.h5`` placeholder (overlap-only runs with ``keep_h0=False``) is
+      never used: only then are the representatives run once more, stopping before the SCF
+      (``output_rs_matrices_stop``, patched FHI-aims, the flow's settings and k-points otherwise), collected in
+      ``output_root/aims_h0`` and converted (H0 kept as ``hamiltonian0.h5``) in ``output_root/deeph_h0``; jobs
+      ``aims_static_h0_<name>``, ``collect_h0_<name>``, ``convert_h0_<name>``. Otherwise no extra run is made:
+      the plan job waits for the representatives' own conversions (SCF runs, collected runs, overlap-only
+      runs with ``keep_h0=True``);
+    - runs one job, ``projection_schur_auto_removal_plan`` (so ``set_run_config(name_filter="projection_schur")``
+      gives it the projection's worker and resources), that proposes the plan from the free-atom levels in
+      ``aims.out``, checks it on H0 and drops shells until the check passes. It writes
+      ``output_root/removal_plan_schur.json`` (an ordinary removal plan) and
+      ``output_root/auto_removal_plan_report.json``;
+    - projects every structure with that plan (each projection job waits for it).
+
+    ``tier``: ``"core"`` or ``"semicore"`` (cutoffs in ``hamilflow.projection.auto_plan.TIER_CUTOFFS_EV``), or
+    a cutoff in eV: fully occupied free-atom shells deeper than this below the atom's highest occupied level
+    are proposed. ``tolerance_meV``: largest allowed |e_reduced - e_full| of H0 over the window (the occupied
+    bands left after the removal plus ``window_factor`` times as many conduction bands), at Gamma plus
+    ``n_kpoints - 1`` points of the projection's k-grid, or at ``kpoints`` (fractional) when given.
+
+    Projection-only flows (``GenerateProjectedDeephInputs``, ``GenerateTwoStepProjectedDeephInputs``) start
+    from a DeepH root, which has neither the free-atom levels nor the basis types: give ``aims_run_dirs``, a
+    folder with one FHI-aims run folder per structure name or a ``{structure name: run folder}`` mapping
+    (``aims.out``, ``basis-indices.out``, ``geometry.in``, gzipped or not). Representatives are chosen among the
+    structures that have a run folder. The AIMS flows know their runs and reject ``aims_run_dirs``. Without any
+    flow, :func:`hamilflow.projection.auto_plan.auto_removal_plan` does the same on given folders, and the
+    written plan file can then be passed to any projection.
+
+    Only the first projection can use it, with ``reduction_mode="schur"``, and not inside a
+    ``ProjectionRemovalPlanConfig``: the plan is per element and the same for every structure.
+    """
+
+    output_root: str | Path
+    tier: str | float = "core"
+    tolerance_meV: float = DEFAULT_TOLERANCE_MEV
+    window_factor: float = DEFAULT_WINDOW_FACTOR
+    n_kpoints: int = DEFAULT_N_KPOINTS
+    kpoints: tuple[tuple[float, float, float], ...] | None = None
+    representatives: tuple[str, ...] | None = None
+    aims_run_dirs: str | Path | Mapping[str, str | Path] | None = None
+
+    def __post_init__(self):
+        resolve_tier_cutoff(self.tier)
+        if not self.tolerance_meV > 0:
+            raise ValueError(f"tolerance_meV must be positive, got {self.tolerance_meV}")
+        if not self.window_factor >= 0:
+            raise ValueError(f"window_factor must be >= 0, got {self.window_factor}")
+        if int(self.n_kpoints) < 1:
+            raise ValueError(f"n_kpoints must be at least 1, got {self.n_kpoints}")
+        if self.kpoints is not None:
+            kpoints = tuple(tuple(float(x) for x in k) for k in self.kpoints)
+            if not kpoints or any(len(k) != 3 for k in kpoints):
+                raise ValueError(f"kpoints must be a non-empty list of 3 fractional coordinates, got {self.kpoints}")
+            object.__setattr__(self, "kpoints", kpoints)
+        if self.representatives is not None:
+            if isinstance(self.representatives, str) or not self.representatives:
+                raise ValueError(f"representatives must be a non-empty list of structure names, got "
+                                 f"{self.representatives!r}")
+            object.__setattr__(self, "representatives", tuple(str(n) for n in self.representatives))
+        if isinstance(self.aims_run_dirs, Mapping):
+            object.__setattr__(self, "aims_run_dirs", {str(k): Path(v) for k, v in self.aims_run_dirs.items()})
+        elif self.aims_run_dirs is not None:
+            object.__setattr__(self, "aims_run_dirs", Path(self.aims_run_dirs))
+
+
+@dataclass(frozen=True, slots=True)
 class ProjectDeephInputsConfig:
     """
     Configuration for projecting a DeepH-formatted directory tree.
@@ -118,10 +209,14 @@ class ProjectDeephInputsConfig:
 
     ``project_h0`` (default True): project each structure's ``hamiltonian0.h5``
     (H0) when it has one, also with ``overlap_only`` (see ``ProjectionConfig``).
+
+    ``removal_plan`` can be an :class:`AutoRemovalPlanConfig` in the first (Schur) projection of
+    ``GenerateAimsToProjectedDeephData`` and ``GenerateOvlOnlyAimsToProjectedDeephData``: the plan is then
+    made by the flow (see there). Other flows reject it.
     """
 
     output_root: str | Path
-    removal_plan: RemovalPlanLike | ProjectionRemovalPlanConfig
+    removal_plan: RemovalPlanLike | ProjectionRemovalPlanConfig | AutoRemovalPlanConfig
     structure_pattern: str = "*"
     kgrid: tuple[int, int, int] | None = None
     user_kpoints_settings: dict[str, Any] | Any | None = None
@@ -167,10 +262,32 @@ def projection_kpoints_kwargs(
     return {"kgrid": kgrid_from_properties(source, structure_name), "user_kpoints_settings": None}
 
 
+AUTO_PLAN_ONLY_IN_FLOWS = (
+    "AutoRemovalPlanConfig is only supported as the removal_plan of the first (Schur) projection of a flow "
+    "(GenerateAimsToProjectedDeephData, GenerateOvlOnlyAimsToProjectedDeephData, GenerateProjectedDeephInputs, "
+    "GenerateTwoStepProjectedDeephInputs), which resolves it once for all structures; it cannot be part of a "
+    "ProjectionRemovalPlanConfig (the plan is per element, the same for every structure). Elsewhere, run "
+    "hamilflow.projection.auto_plan.auto_removal_plan once and pass the written removal_plan_schur.json."
+)
+
+
+def reject_auto_removal_plan_in(removal_plan: object) -> None:
+    """Raise if a ProjectionRemovalPlanConfig holds an AutoRemovalPlanConfig anywhere."""
+    if isinstance(removal_plan, ProjectionRemovalPlanConfig):
+        plans = [removal_plan.default_plan, *removal_plan.per_structure.values(),
+                 *removal_plan.pattern_overrides.values()]
+        if any(isinstance(p, AutoRemovalPlanConfig) for p in plans):
+            raise ValueError(AUTO_PLAN_ONLY_IN_FLOWS)
+
+
 def resolve_projection_removal_plan(
     structure_name: str,
-    removal_plan: RemovalPlanLike | ProjectionRemovalPlanConfig,
+    removal_plan: RemovalPlanLike | ProjectionRemovalPlanConfig | AutoRemovalPlanConfig,
 ) -> RemovalPlanLike:
+    """The removal plan of one structure. An ``AutoRemovalPlanConfig`` is resolved by the flows, not here."""
+    if isinstance(removal_plan, AutoRemovalPlanConfig):
+        raise ValueError(AUTO_PLAN_ONLY_IN_FLOWS)  # noqa: TRY004 - a supported type, in the wrong flow
+    reject_auto_removal_plan_in(removal_plan)
     if isinstance(removal_plan, ProjectionRemovalPlanConfig):
         return resolve_structure_removal_plan(
             structure_name=structure_name,
@@ -179,6 +296,99 @@ def resolve_projection_removal_plan(
             pattern_overrides=removal_plan.pattern_overrides,
         )
     return removal_plan
+
+
+def _auto_plan_sub_flow(
+    auto: AutoRemovalPlanConfig,
+    representatives: list[str],
+    conversions: list[Any],
+    elements: dict[str, list[str]],
+    jobs: list[Job] | None = None,
+) -> tuple[Flow, Any]:
+    """
+    The ``auto_removal_plan`` sub-flow: ``jobs`` (extra H0-only runs, if any) and the plan job, which takes the
+    representatives' conversion outputs (or equivalent dicts). Returns it and the reference to the plan payload.
+    """
+    plan_job = make_auto_removal_plan(
+        representatives=conversions,
+        output_dir=str(Path(auto.output_root)),
+        tier=auto.tier,
+        tolerance_meV=auto.tolerance_meV,
+        window_factor=auto.window_factor,
+        n_kpoints=auto.n_kpoints,
+        kpoints=None if auto.kpoints is None else [list(k) for k in auto.kpoints],
+        elements=sorted(set().union(*elements.values())),
+    )
+    plan_job.name = AUTO_REMOVAL_PLAN_JOB_NAME
+    flow = Flow(jobs=[*(jobs or []), plan_job], name="auto_removal_plan", output=plan_job.output)
+    return flow, plan_job.output["removal_plan"]
+
+
+def _check_auto_plan_stage(config: ProjectDeephInputsConfig, second: ProjectDeephInputsConfig | None) -> None:
+    """AutoRemovalPlanConfig only in the first (Schur) stage, never inside a ProjectionRemovalPlanConfig."""
+    reject_auto_removal_plan_in(config.removal_plan)
+    if second is not None:
+        if isinstance(second.removal_plan, AutoRemovalPlanConfig):
+            raise ValueError(
+                "AutoRemovalPlanConfig only makes stage-1 (Schur) plans: the second projection needs a "
+                "user-written plan"
+            )
+        reject_auto_removal_plan_in(second.removal_plan)
+    if isinstance(config.removal_plan, AutoRemovalPlanConfig) and config.reduction_mode != "schur":
+        raise ValueError(
+            f"AutoRemovalPlanConfig makes Schur plans, but the projection's reduction_mode is "
+            f"{config.reduction_mode!r}"
+        )
+
+
+def _deeph_root_auto_plan_flow(
+    auto: AutoRemovalPlanConfig, deeph_inputs_root: Path, structure_names: list[str], flow_name: str
+) -> tuple[Flow, Any]:
+    """
+    Auto plan for the projection-only flows, which start from converted data: the representatives' FHI-aims run
+    folders (free-atom levels and basis types, which a DeepH root does not have) come from ``auto.aims_run_dirs``.
+    """
+    if auto.aims_run_dirs is None:
+        raise ValueError(
+            f"{flow_name} starts from a DeepH root, which has no aims.out / basis-indices.out: give "
+            "AutoRemovalPlanConfig(aims_run_dirs=...) (a folder with one FHI-aims run per structure name, or a "
+            "{structure name: run folder} mapping) for the structures that may serve as representatives"
+        )
+    run_dirs = (
+        {name: Path(path) for name, path in auto.aims_run_dirs.items()}
+        if isinstance(auto.aims_run_dirs, Mapping)
+        else {name: Path(auto.aims_run_dirs) / name for name in structure_names
+              if (Path(auto.aims_run_dirs) / name).is_dir()}
+    )
+    elements: dict[str, list[str]] = {}
+    sizes: dict[str, int] = {}
+    for name in structure_names:
+        with open(deeph_inputs_root / name / DEEPX_INFO_FILENAME, encoding="utf-8") as f:
+            info = json.load(f)
+        elements[name] = sorted(info["elements_orbital_map"])
+        sizes[name] = int(info["orbits_quantity"])
+    with_runs = [name for name in structure_names if name in run_dirs]
+    missing = sorted(set().union(*elements.values()) - set().union(*(elements[n] for n in with_runs)))
+    if missing:
+        raise ValueError(
+            f"AutoRemovalPlanConfig.aims_run_dirs has FHI-aims runs for {with_runs}, which do not contain "
+            f"{missing}: add the run folders of structures containing them"
+        )
+    representatives = select_representatives(
+        {n: elements[n] for n in with_runs}, sizes, override=auto.representatives
+    )
+    for name in representatives:
+        if name not in run_dirs:
+            raise ValueError(f"representative {name!r} has no FHI-aims run folder in aims_run_dirs")
+        for needed in ("aims.out", "basis-indices.out", "geometry.in"):
+            if not any((run_dirs[name] / f).is_file() for f in (needed, f"{needed}.gz")):
+                raise ValueError(f"{run_dirs[name]} (run of representative {name!r}) has no {needed}")
+    conversions = [
+        {"structure_name": n, "input_dir": str(run_dirs[n]), "deeph_dir": str(deeph_inputs_root / n)}
+        for n in representatives
+    ]
+    logger.info(f"{flow_name}: automatic removal plan from {representatives}")
+    return _auto_plan_sub_flow(auto, representatives, conversions, elements)
 
 
 @dataclass
@@ -428,7 +638,10 @@ class GenerateProjectedDeephInputs:
     """
     Create a projection-only flow over an existing DeepH input root.
 
-    One projection job is created per matched child directory.
+    One projection job is created per matched child directory. With an
+    ``AutoRemovalPlanConfig`` (and its ``aims_run_dirs``) as the removal plan, a
+    ``projection_schur_auto_removal_plan`` job makes the plan first and every
+    projection waits for it.
     """
 
     deeph_inputs_root: str | Path
@@ -452,9 +665,16 @@ class GenerateProjectedDeephInputs:
                 f"{deeph_inputs_root} matching pattern {self.projection_config.structure_pattern}"
             )
 
+        _check_auto_plan_stage(self.projection_config, None)
+        auto_flow = auto_plan = None
+        if isinstance(self.projection_config.removal_plan, AutoRemovalPlanConfig):
+            auto_flow, auto_plan = _deeph_root_auto_plan_flow(
+                self.projection_config.removal_plan, deeph_inputs_root, structure_names, self.name
+            )
+
         projection_jobs: list[Job] = []
         for structure_name in structure_names:
-            removal_plan = resolve_projection_removal_plan(
+            removal_plan = auto_plan if auto_flow is not None else resolve_projection_removal_plan(
                 structure_name=structure_name,
                 removal_plan=self.projection_config.removal_plan,
             )
@@ -485,6 +705,9 @@ class GenerateProjectedDeephInputs:
             "projected_root": str(Path(self.projection_config.output_root).resolve()),
             "structure_names": structure_names,
             "projection_results": [job.output for job in projection_jobs],
+            "auto_removal_plan": None if auto_flow is None else auto_flow.output,
         }
         logger.info(f"{self.name}: {len(structure_names)} structures under {deeph_inputs_root}")
-        return Flow(jobs=projection_jobs, name=self.name, output=outputs)
+        return Flow(
+            jobs=([] if auto_flow is None else [auto_flow]) + projection_jobs, name=self.name, output=outputs
+        )

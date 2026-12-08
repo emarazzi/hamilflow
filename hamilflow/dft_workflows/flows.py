@@ -6,6 +6,7 @@ higher-level wrappers.
 
 __all__ = [
     "DEFAULT_AIMS_KWARGS",
+    "AutoRemovalPlanConfig",
     "ConvertAimsToDeephConfig",
     "GenerateAimsDFTData",
     "GenerateAimsToProjectedDeephData",
@@ -20,6 +21,7 @@ __all__ = [
 
 from .flows_base import (
     DEFAULT_AIMS_KWARGS,
+    AutoRemovalPlanConfig,
     ConvertAimsToDeephConfig,
     GenerateAimsDFTData,
     GenerateProjectedDeephInputs,

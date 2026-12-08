@@ -1,0 +1,350 @@
+"""
+Automatic stage-1 removal plan (``hamilflow.projection.auto_plan``).
+
+Parsers run on trimmed real FHI-aims outputs (``data/auto_plan``: the MoS2 H0 run of projections_benchmark, tight
+basis, and the free-atom tables of its Al, hBN, SiC and SiO2 runs). The check and the loop run on the synthetic
+Mo1S2-like structure of conftest.py, with fake FHI-aims files describing its basis.
+"""
+
+import gzip
+import json
+import shutil
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from hamilflow._constants import DEEPX_HAMILTONIAN0_FILENAME
+from hamilflow.projection.auto_plan import (
+    PLAN_FILENAME,
+    REPORT_FILENAME,
+    TIER_CUTOFFS_EV,
+    BasisShell,
+    FreeAtomLevel,
+    auto_removal_plan,
+    check_kpoints,
+    check_removal_plan,
+    parse_aims_basis_shells,
+    parse_aims_free_atom_levels,
+    propose_removal_plan,
+    removal_plan_payload,
+    resolve_tier_cutoff,
+    select_representatives,
+)
+from hamilflow.projection.io import zero_h5_entries
+from hamilflow.projection.removal import coerce_removal_plan, resolve_indices_from_rules
+
+DATA = Path(__file__).parent / "data" / "auto_plan"
+MOS2 = DATA / "MoS2"
+# info.json of the MoS2 conversion (tight basis)
+MOS2_ORBITAL_MAP = {"Mo": [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 4], "S": [0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 4]}
+
+# The hand-written plans of projections_benchmark/plans, per element
+CORE_ONLY = {
+    "B": ["1s"], "C": ["1s"], "N": ["1s"], "O": ["1s"],
+    "Al": ["1s", "2s", "1p"], "Si": ["1s", "2s", "1p"], "S": ["1s", "2s", "1p"],
+    "Mo": ["1s", "2s", "3s", "1p", "2p", "1d"],
+}
+SEMICORE = {**CORE_ONLY, "Mo": ["1s", "2s", "3s", "4s", "1p", "2p", "3p", "1d"]}
+
+
+# --- parsers ------------------------------------------------------------------------------------------------------
+
+
+def test_free_atom_levels_of_mos2():
+    levels = parse_aims_free_atom_levels(MOS2 / "aims.out")
+    assert set(levels) == {"Mo", "S"}
+    mo = {lv.label: lv for lv in levels["Mo"]}
+    assert list(mo) == ["1s", "2s", "3s", "4s", "5s", "2p", "3p", "4p", "3d", "4d"]
+    assert mo["4p"].energy_eV == pytest.approx(-38.3174)
+    assert mo["4p"].fully_occupied and mo["3d"].fully_occupied
+    assert not mo["5s"].fully_occupied and not mo["4d"].fully_occupied
+    # the later "List of free ionic orbitals" and "atomic basis orbitals" tables are not free-atom levels
+    assert [lv.label for lv in levels["S"]] == ["1s", "2s", "3s", "2p", "3p"]
+
+
+def test_free_atom_levels_of_several_runs_keep_the_first_table_of_each_species():
+    levels = parse_aims_free_atom_levels(DATA / "free_atoms_aims.out")
+    assert set(levels) == {"Al", "N", "B", "C", "Si", "O"}
+    assert [lv.occupation for lv in levels["B"]] == [2.0, 2.0, 1.0]
+
+
+def test_gzipped_outputs_are_read(tmp_path):
+    for name in ("aims.out", "basis-indices.out", "geometry.in"):
+        with open(MOS2 / name, "rb") as fi, gzip.open(tmp_path / f"{name}.gz", "wb") as fo:
+            shutil.copyfileobj(fi, fo)
+    assert parse_aims_free_atom_levels(tmp_path / "aims.out") == parse_aims_free_atom_levels(MOS2 / "aims.out")
+    assert parse_aims_basis_shells(tmp_path / "basis-indices.out", tmp_path / "geometry.in") == (
+        parse_aims_basis_shells(MOS2 / "basis-indices.out", MOS2 / "geometry.in")
+    )
+
+
+def test_missing_free_atom_table_is_an_error(tmp_path):
+    (tmp_path / "aims.out").write_text("nothing here\n")
+    with pytest.raises(ValueError, match="List of occupied orbitals"):
+        parse_aims_free_atom_levels(tmp_path / "aims.out")
+
+
+def test_basis_shells_follow_the_aims_order_with_the_ionic_5s_before_the_atomic_5s():
+    shells = parse_aims_basis_shells(MOS2 / "basis-indices.out", MOS2 / "geometry.in", MOS2_ORBITAL_MAP)
+    mo_s = [(s.basis_type, s.label, s.selector) for s in shells["Mo"] if s.l == 0]
+    assert mo_s == [
+        ("atomic", "1s", "1s"), ("atomic", "2s", "2s"), ("atomic", "3s", "3s"), ("atomic", "4s", "4s"),
+        ("ionic", "5s", "5s"), ("atomic", "5s", "6s"),
+    ]
+    mo_p = [(s.basis_type, s.label, s.selector) for s in shells["Mo"] if s.l == 1]
+    assert mo_p == [("atomic", "2p", "1p"), ("atomic", "3p", "2p"), ("atomic", "4p", "3p"), ("ionic", "5p", "4p")]
+    # S: the ionic 3s comes before the atomic 3s too
+    s_s = [(s.basis_type, s.label, s.selector) for s in shells["S"] if s.l == 0]
+    assert s_s == [("atomic", "1s", "1s"), ("atomic", "2s", "2s"), ("ionic", "3s", "3s"), ("atomic", "3s", "4s")]
+    assert [s.l for s in shells["S"]] == MOS2_ORBITAL_MAP["S"]
+
+
+def test_basis_that_does_not_match_the_converted_data_is_rejected():
+    wrong = {**MOS2_ORBITAL_MAP, "S": MOS2_ORBITAL_MAP["S"][:-1]}
+    with pytest.raises(ValueError, match="do not match elements_orbital_map"):
+        parse_aims_basis_shells(MOS2 / "basis-indices.out", MOS2 / "geometry.in", wrong)
+
+
+# --- proposal -----------------------------------------------------------------------------------------------------
+
+
+def _mos2_proposal(tier):
+    levels = parse_aims_free_atom_levels(MOS2 / "aims.out")
+    shells = parse_aims_basis_shells(MOS2 / "basis-indices.out", MOS2 / "geometry.in", MOS2_ORBITAL_MAP)
+    return propose_removal_plan(levels, shells, tier)
+
+
+@pytest.mark.parametrize(("tier", "expected"), [("core", CORE_ONLY), ("semicore", SEMICORE)])
+def test_tiers_reproduce_the_hand_written_mos2_plans(tier, expected):
+    removed, _ = _mos2_proposal(tier)
+    assert {el: sorted(c.selector for c in cands) for el, cands in removed.items()} == {
+        el: sorted(expected[el]) for el in ("Mo", "S")
+    }
+
+
+def _atomic_basis(levels):
+    """An atomic shell for every free-atom level (selectors counted per l in energy order, as in aims)."""
+    shells = {}
+    for el, el_levels in levels.items():
+        counts = {}
+        shells[el] = []
+        for lv in sorted(el_levels, key=lambda lv: (lv.l, lv.n)):
+            counts[lv.l] = counts.get(lv.l, 0) + 1
+            shells[el].append(BasisShell("atomic", lv.n, lv.l, f"{counts[lv.l]}{'spdf'[lv.l]}"))
+    return shells
+
+
+@pytest.mark.parametrize(("tier", "expected"), [("core", CORE_ONLY), ("semicore", SEMICORE)])
+def test_tiers_on_the_other_benchmark_elements(tier, expected):
+    levels = parse_aims_free_atom_levels(DATA / "free_atoms_aims.out")
+    removed, _ = propose_removal_plan(levels, _atomic_basis(levels), tier)
+    assert {el: sorted(c.selector for c in cands) for el, cands in removed.items()} == {
+        el: sorted(expected[el]) for el in levels
+    }
+
+
+def test_partially_occupied_shells_are_never_removed():
+    levels = {"X": [FreeAtomLevel(1, 0, 2.0, -500.0), FreeAtomLevel(2, 1, 5.0, -300.0), FreeAtomLevel(2, 0, 1.0, -1.0)]}
+    removed, table = propose_removal_plan(levels, _atomic_basis(levels), 10.0)
+    assert [c.level for c in removed["X"]] == ["1s"]
+    assert {c.level: c.reason for c in table}["2p"] == "partially occupied"
+
+
+def test_a_level_without_an_atomic_basis_function_is_not_removed():
+    levels = {"X": [FreeAtomLevel(1, 0, 2.0, -500.0), FreeAtomLevel(2, 0, 1.0, -1.0)]}
+    basis = {"X": [BasisShell("hydro", 1, 0, "1s"), BasisShell("atomic", 2, 0, "2s")]}
+    removed, table = propose_removal_plan(levels, basis, "core")
+    assert removed == {}
+    assert table[0].reason == "no atomic basis function"
+
+
+def test_cutoff_is_a_tier_or_a_number():
+    assert resolve_tier_cutoff("core") == TIER_CUTOFFS_EV["core"]
+    assert resolve_tier_cutoff(30) == 30.0
+    for bad in ("valence", -1.0, 0, True):
+        with pytest.raises((ValueError, TypeError)):
+            resolve_tier_cutoff(bad)
+
+
+def test_core_preset_lies_between_mo_4s_and_al_2p():
+    """The benchmark's constraint on the "core" cutoff (see TIER_CUTOFFS_EV)."""
+    levels = parse_aims_free_atom_levels(DATA / "free_atoms_aims.out") | parse_aims_free_atom_levels(MOS2 / "aims.out")
+
+    def depth(el, label):
+        homo = max(lv.energy_eV for lv in levels[el] if lv.occupation > 0)
+        return homo - next(lv.energy_eV for lv in levels[el] if lv.label == label)
+
+    assert depth("Mo", "4s") < TIER_CUTOFFS_EV["core"] < depth("Al", "2p")
+    assert depth("O", "2s") < TIER_CUTOFFS_EV["semicore"] < depth("Mo", "4p")
+
+
+def test_payload_is_an_ordinary_removal_plan():
+    removed, _ = _mos2_proposal("semicore")
+    payload = removal_plan_payload(removed, ["made by a test"])
+    assert payload["_comment"] == ["made by a test"]
+    assert [rule["target_elements"] for rule in payload["rules"]] == [["Mo"], ["S"]]
+    assert payload["rules"][0]["remove_shells"] == ["1s", "2s", "3s", "4s", "1p", "2p", "3p", "1d"]
+    rm, _ = resolve_indices_from_rules(["Mo", "S", "S"], MOS2_ORBITAL_MAP, coerce_removal_plan(payload))
+    n_mo = 4 * 1 + 3 * 3 + 5  # Mo 1s-4s, 2p-4p, 3d
+    n_s = 2 * 1 + 3  # S 1s 2s 2p
+    assert len(rm) == n_mo + 2 * n_s
+    # json round trip, as the flow and the files do
+    assert coerce_removal_plan(json.loads(json.dumps(payload))) == coerce_removal_plan(payload)
+
+
+# --- representatives ----------------------------------------------------------------------------------------------
+
+
+BENCHMARK_ELEMENTS = {
+    "Al": {"Al"}, "hBN": {"B", "N"}, "MoS2": {"Mo", "S"}, "MoS2_AA": {"Mo", "S"}, "MoS2_AB": {"Mo", "S"},
+    "Si": {"Si"}, "SiC": {"Si", "C"}, "SiO2": {"Si", "O"},
+}
+BENCHMARK_ATOMS = {"Al": 1, "hBN": 2, "MoS2": 3, "MoS2_AA": 6, "MoS2_AB": 6, "Si": 2, "SiC": 2, "SiO2": 9}
+
+
+def test_representatives_are_a_small_set_cover():
+    chosen = select_representatives(BENCHMARK_ELEMENTS, BENCHMARK_ATOMS)
+    assert chosen == ["SiC", "hBN", "MoS2", "Al", "SiO2"]
+    assert set().union(*(BENCHMARK_ELEMENTS[n] for n in chosen)) == set().union(*BENCHMARK_ELEMENTS.values())
+
+
+def test_representatives_prefer_the_smaller_cell():
+    assert select_representatives({"big": {"Si"}, "small": {"Si"}}, {"big": 8, "small": 2}) == ["small"]
+
+
+def test_representatives_override_must_cover_every_element():
+    assert select_representatives(BENCHMARK_ELEMENTS, BENCHMARK_ATOMS, ["SiO2", "SiC", "hBN", "MoS2_AA", "Al"]) == [
+        "SiO2", "SiC", "hBN", "MoS2_AA", "Al",
+    ]
+    with pytest.raises(ValueError, match=r"do not contain \['Al'\]"):
+        select_representatives(BENCHMARK_ELEMENTS, BENCHMARK_ATOMS, ["SiO2", "SiC", "hBN", "MoS2"])
+    with pytest.raises(ValueError, match="not among the structures"):
+        select_representatives(BENCHMARK_ELEMENTS, BENCHMARK_ATOMS, ["nope"])
+
+
+# --- check and loop on the synthetic structure --------------------------------------------------------------------
+
+MO_CORE_PLAN = {"rules": [{"target_elements": ["Mo"], "remove_shells": ["1s"]}]}
+
+
+def test_check_kpoints_are_gamma_and_points_of_the_grid():
+    ks = check_kpoints((3, 3, 1), 4)
+    np.testing.assert_array_equal(ks[0], [0, 0, 0])
+    assert len(ks) == 4 and len({tuple(k) for k in ks}) == 4
+    assert np.all((ks * 3) % 1 == 0)
+    assert len(check_kpoints((1, 1, 1), 4)) == 1
+
+
+def test_removing_an_exactly_decoupled_core_level_has_no_error(make_synthetic_structure):
+    structure = make_synthetic_structure(core_level=-20000.0)
+    check = check_removal_plan(structure.path, MO_CORE_PLAN)
+    assert check["passed"] and check["n_removed"] == 1
+    assert check["max_abs_error_meV"] < 1e-6
+    assert check["index_shift_matching"]
+    (coupling,) = check["shell_coupling_eV"]
+    assert coupling["element"] == "Mo" and coupling["shell"] == "1s" and coupling["coupling_eV"] < 1e-20
+    assert coupling["energy_eV"] == pytest.approx(-20000.0)
+
+
+def test_matching_finds_the_removed_state_when_it_is_not_the_lowest(make_synthetic_structure):
+    """A decoupled orbital above the window: band i + N_removed would be wrong, the removed weight is not."""
+    structure = make_synthetic_structure(core_level=50.0)
+    check = check_removal_plan(structure.path, MO_CORE_PLAN)
+    assert check["max_abs_error_meV"] < 1e-6
+    assert not check["index_shift_matching"]
+
+
+def test_a_coupled_shell_fails(make_synthetic_structure):
+    structure = make_synthetic_structure()
+    check = check_removal_plan(structure.path, MO_CORE_PLAN, kpoints=[[0, 0, 0], [0.5, 0.25, 0]])
+    assert not check["passed"]
+    assert check["max_abs_error_meV"] > 10
+    assert len(check["kpoints"]) == 2
+    assert check["shell_coupling_eV"][0]["coupling_eV"] > 0
+
+
+def test_window_counts_the_surviving_occupied_bands(make_synthetic_structure):
+    structure = make_synthetic_structure(core_level=-20000.0)
+    # occupation 6: 3 occupied bands, 1 removed -> 2 valence + 2 conduction (factor 1), 1 + 1 with factor 0.5
+    assert check_removal_plan(structure.path, MO_CORE_PLAN)["n_window"] == 4
+    assert check_removal_plan(structure.path, MO_CORE_PLAN, window_factor=0.5)["n_window"] == 3
+    assert check_removal_plan(structure.path, {"rules": []})["n_window"] == 6  # 3 + 3
+
+
+def test_check_uses_h0_first_then_the_scf_h_and_never_a_placeholder(make_synthetic_structure):
+    structure = make_synthetic_structure(core_level=-20000.0)
+    # no H0: the SCF H in hamiltonian.h5
+    check = check_removal_plan(structure.path, MO_CORE_PLAN)
+    assert (check["hamiltonian"], check["hamiltonian_file"]) == ("H", "hamiltonian.h5")
+    with pytest.raises(FileNotFoundError, match="hamiltonian0.h5"):
+        check_removal_plan(structure.path, MO_CORE_PLAN, require_h0=True)
+
+    # a conversion with H0: hamiltonian.h5 is Delta H, which alone is wrong (here the coupled perturbation)
+    structure.write_hamiltonian(structure.H_R, structure.path / DEEPX_HAMILTONIAN0_FILENAME)
+    structure.write_hamiltonian(structure.perturbation(), structure.path / "hamiltonian.h5")
+    check = check_removal_plan(structure.path, MO_CORE_PLAN)
+    assert (check["hamiltonian"], check["hamiltonian_file"]) == ("H0", DEEPX_HAMILTONIAN0_FILENAME)
+    assert check["passed"] and check["max_abs_error_meV"] < 1e-6
+
+    # an overlap-only conversion: H0 next to a zero placeholder; without H0 the placeholder is refused
+    zero_h5_entries(structure.path / "hamiltonian.h5")
+    assert check_removal_plan(structure.path, MO_CORE_PLAN, require_h0=True)["hamiltonian"] == "H0"
+    (structure.path / DEEPX_HAMILTONIAN0_FILENAME).unlink()
+    with pytest.raises(ValueError, match="all zeros"):
+        check_removal_plan(structure.path, MO_CORE_PLAN)
+
+
+def test_spinful_data_is_refused(make_synthetic_structure, tmp_path, fake_aims_run):
+    structure = make_synthetic_structure(spinful=True, core_level=-20000.0)
+    with pytest.raises(NotImplementedError, match="spinful"):
+        check_removal_plan(structure.path, MO_CORE_PLAN)
+    with pytest.raises(NotImplementedError, match="spinful"):
+        auto_removal_plan([("s", fake_aims_run(tmp_path / "aims"), structure.path)])
+
+
+def test_auto_plan_keeps_a_decoupled_core_and_writes_plan_and_report(make_synthetic_structure, tmp_path, fake_aims_run):
+    structure = make_synthetic_structure(core_level=-20000.0)
+    aims_dir = fake_aims_run(tmp_path / "aims")
+    result = auto_removal_plan([{"name": "s", "aims_dir": aims_dir, "deeph_dir": structure.path}],
+                               tier="semicore", output_dir=tmp_path / "out")
+    assert [rule["remove_shells"] for rule in result.removal_plan["rules"]] == [["1s"]]
+    assert result.plan_path == tmp_path / "out" / PLAN_FILENAME
+    assert json.loads(result.plan_path.read_text()) == result.removal_plan
+    report = json.loads((tmp_path / "out" / REPORT_FILENAME).read_text())
+    assert report["proposed"] == report["final"] == {"Mo": ["1s"]}
+    assert len(report["iterations"]) == 1 and "dropped" not in report["iterations"][0]
+    assert {c["level"]: c["removed"] for c in report["candidates"] if c["element"] == "Mo"} == {"1s": True, "2p": False}
+
+
+def test_auto_plan_drops_a_coupled_shell(make_synthetic_structure, tmp_path, fake_aims_run):
+    structure = make_synthetic_structure()
+    result = auto_removal_plan([("s", fake_aims_run(tmp_path / "aims"), structure.path)], tier="core")
+    assert result.removal_plan["rules"] == []
+    first, last = result.report["iterations"]
+    assert not first["checks"]["s"]["passed"] and last["checks"]["s"]["passed"]
+    assert first["dropped"]["element"] == "Mo" and first["dropped"]["shell"] == "1s"
+    assert result.report["proposed"] == {"Mo": ["1s"]} and result.report["final"] == {}
+    assert last["max_abs_error_meV"]["s"] == 0.0
+
+
+def test_a_looser_tolerance_keeps_the_coupled_shell(make_synthetic_structure, tmp_path, fake_aims_run):
+    structure = make_synthetic_structure()
+    result = auto_removal_plan([("s", fake_aims_run(tmp_path / "aims"), structure.path)], tolerance_meV=1e9)
+    assert result.report["final"] == {"Mo": ["1s"]}
+
+
+def test_auto_plan_checks_that_the_elements_are_covered(make_synthetic_structure, tmp_path, fake_aims_run):
+    structure = make_synthetic_structure(core_level=-20000.0)
+    with pytest.raises(ValueError, match=r"no representative structure contains \['O'\]"):
+        auto_removal_plan([("s", fake_aims_run(tmp_path / "aims"), structure.path)], elements=["Mo", "S", "O"])
+
+
+def test_auto_plan_refuses_different_bases_of_an_element(make_synthetic_structure, tmp_path, fake_aims_run):
+    first = make_synthetic_structure("a", core_level=-20000.0)
+    second = make_synthetic_structure("b", core_level=-20000.0)
+    other = fake_aims_run(tmp_path / "aims_b")
+    text = (other / "basis-indices.out").read_text()
+    (other / "basis-indices.out").write_text(text.replace("1 atomic     1   1   0   0", "1 hydro      1   1   0   0"))
+    with pytest.raises(ValueError, match="the basis of Mo differs"):
+        auto_removal_plan([("a", fake_aims_run(tmp_path / "aims_a"), first.path), ("b", other, second.path)])

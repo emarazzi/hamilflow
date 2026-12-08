@@ -466,3 +466,61 @@ def run_projection_for_structure(
         payload = result.to_dict()
         payload["structure_name"] = structure_name
         return payload
+
+
+# Name of the automatic removal-plan job: starts like the Schur projections, so that
+# set_run_config(name_filter="projection_schur") gives it their worker and resources (never the login-node one).
+AUTO_REMOVAL_PLAN_JOB_NAME = "projection_schur_auto_removal_plan"
+
+
+@job
+def make_auto_removal_plan(
+    representatives: list[dict[str, Any]],
+    output_dir: str | Path,
+    tier: str | float = "core",
+    tolerance_meV: float = 10.0,
+    window_factor: float = 1.0,
+    n_kpoints: int = 4,
+    kpoints: Sequence[Sequence[float]] | None = None,
+    elements: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Make the stage-1 (Schur) removal plan of a dataset from its representative structures.
+
+    ``representatives``: the outputs of their ``convert_aims_to_deeph_structure`` jobs (``structure_name``,
+    ``input_dir`` = the collected FHI-aims run, ``deeph_dir`` = its conversion, with H0 as ``hamiltonian0.h5`` or
+    else a non-zero ``hamiltonian.h5``, used in that order). ``elements``: every element of the dataset, which the representatives must contain.
+    See :func:`hamilflow.projection.auto_plan.auto_removal_plan`; the plan and the report are written to
+    ``output_dir``. The output holds the plan payload (``removal_plan``, what the projections take), the file
+    paths and a short summary (the full report is in its file).
+    """
+    from ..projection.auto_plan import auto_removal_plan
+
+    with job_logging():
+        structures = [
+            {"name": rep["structure_name"], "aims_dir": rep["input_dir"], "deeph_dir": rep["deeph_dir"]}
+            for rep in representatives
+        ]
+        result = auto_removal_plan(
+            structures,
+            tier=tier,
+            tolerance_meV=tolerance_meV,
+            window_factor=window_factor,
+            n_kpoints=n_kpoints,
+            kpoints=kpoints,
+            output_dir=output_dir,
+            elements=elements,
+        )
+        report = result.report
+        final = report["iterations"][-1]
+        return {
+            "removal_plan": result.removal_plan,
+            "plan_path": str(result.plan_path),
+            "report_path": str(result.report_path),
+            "representatives": [s["name"] for s in structures],
+            "proposed": report["proposed"],
+            "final": report["final"],
+            "dropped": [it["dropped"] for it in report["iterations"] if "dropped" in it],
+            "max_abs_error_meV": final["max_abs_error_meV"],
+            "hamiltonian": {name: check["hamiltonian"] for name, check in final["checks"].items()},
+        }
