@@ -498,13 +498,16 @@ MO_S_AND_P_PLAN = {"rules": [{"target_elements": ["Mo"], "remove_shells": ["1s",
 MO_P = [1, 2, 3]
 
 
-def _set_mo_core_levels(structure, s_level, p_level):
-    """Mo s and p at the given (H, S) energies (H = level x S within each shell, also between the Mo images)."""
+def _set_mo_core_levels(structure, s_level, p_level, image_hopping=0.0):
+    """
+    Mo s and p at the given (H, S) energies (H = level x S within each shell, also between the Mo images),
+    plus ``image_hopping`` on the Mo s - Mo s blocks of R != 0.
+    """
     H = structure.H_R.copy()
     for orbitals, level in ((MO_S, s_level), (MO_P, p_level)):
         block = np.ix_(orbitals, orbitals)
-        for iR in range(len(structure.Rs)):
-            H[iR][block] = level * structure.S_R[iR][block]
+        for iR, R in enumerate(structure.Rs):
+            H[iR][block] = level * structure.S_R[iR][block] + (image_hopping if orbitals is MO_S and R.any() else 0)
     structure.write_hamiltonian(H, structure.path / "hamiltonian.h5")
     info = json.loads((structure.path / "info.json").read_text())
     info["occupation"] = 10  # the 4 removed orbitals are occupied
@@ -560,3 +563,89 @@ def test_a_shallow_delta_h_is_still_refused(make_synthetic_structure):
     _set_mo_core_levels(structure, 0.5, -0.3)
     with pytest.raises(ValueError, match=r"Mo 1s: .*\(shift \+50.50 eV, limit 5.00 eV\)"):
         check_removal_plan(structure.path, MO_S_AND_P_PLAN, free_atom_levels=SHALLOW_LEVELS)
+
+
+
+# --- round 3 stress-test fixes: valence shells, n_val <= 0, shells in the window ---------------------------------
+
+def test_a_valence_shell_far_from_its_free_atom_level_is_not_refused(make_synthetic_structure):
+    """1p 6 eV below the HOMO, on site 12 eV off (neighbours' potential): reported, not enforced."""
+    structure = make_synthetic_structure()
+    _set_mo_core_levels(structure, -20000.0, -10.0 + 12.0)
+    levels = {("Mo", "1s"): (-20000.0, 19995.0), ("Mo", "1p"): (-10.0, 6.0)}
+    deepest, valence = check_removal_plan(structure.path, MO_S_AND_P_PLAN, free_atom_levels=levels)[
+        "shell_energy_check"]
+    assert deepest["ok"] is True and valence["ok"] is None
+    assert valence["difference_eV"] == pytest.approx(12.0)
+
+
+def test_an_atom_with_only_shallow_removed_shells_is_not_enforced(make_synthetic_structure):
+    structure = make_synthetic_structure()
+    _set_mo_core_levels(structure, 0.5, -0.3)  # 20 eV off the 1s level, but the 1s is only 15 eV deep
+    levels = {("Mo", "1s"): (-20.0, 15.0), ("Mo", "1p"): (-10.0, 6.0)}
+    check = check_removal_plan(structure.path, MO_S_AND_P_PLAN, free_atom_levels=levels)
+    assert [e["ok"] for e in check["shell_energy_check"]] == [None, None]
+
+
+def test_on_site_check_ignores_the_periodic_images(make_synthetic_structure):
+    """The check reads the R = 0 block: a large coupling to the atom's own images does not move the level."""
+    structure = make_synthetic_structure()
+    _set_mo_core_levels(structure, -20000.0, -19000.0, image_hopping=500.0)  # moves the level at Gamma by keV
+    (entry, _) = check_removal_plan(structure.path, MO_S_AND_P_PLAN, free_atom_levels=MO_LEVELS)[
+        "shell_energy_check"]
+    assert entry["atom_shift_eV"] == pytest.approx(0.0, abs=1e-6)
+
+
+@pytest.mark.parametrize(("plan", "n_removed"), [(MO_CORE_PLAN, 1), (MO_S_AND_P_PLAN, 4)], ids=["n_val=0", "n_val<0"])
+def test_no_valence_band_left_fails_the_check(make_synthetic_structure, plan, n_removed):
+    structure = make_synthetic_structure(core_level=CORE_LEVEL)
+    info = json.loads((structure.path / "info.json").read_text())
+    info["occupation"] = 2  # one occupied band
+    (structure.path / "info.json").write_text(json.dumps(info))
+    check = check_removal_plan(structure.path, plan)
+    assert not check["passed"] and check["n_removed"] == n_removed and check["n_window"] == 0
+    assert "no valence band is left" in check["failure"]
+
+
+def test_no_valence_band_left_makes_the_loop_drop(make_synthetic_structure, tmp_path, fake_aims_run):
+    structure = make_synthetic_structure(core_level=CORE_LEVEL)
+    info = json.loads((structure.path / "info.json").read_text())
+    info["occupation"] = 2
+    (structure.path / "info.json").write_text(json.dumps(info))
+    report = auto_removal_plan([("s", fake_aims_run(tmp_path / "aims"), structure.path)]).report
+    first = report["iterations"][0]
+    assert "no valence band" in first["failures"]["s"] and first["dropped"]["shell"] == "1s"
+    assert report["final"] == {}
+
+
+SHALLOW_S_AIMS_OUT = """
+  Species: Mo
+
+  List of occupied orbitals and eigenvalues:
+    n    l              occ      energy [Ha]    energy [eV]
+    1    0           2.0000        -0.734987       -20.0000
+    2    1           2.0000        -0.183750        -5.0000
+
+
+  Species: S
+
+  List of occupied orbitals and eigenvalues:
+    n    l              occ      energy [Ha]    energy [eV]
+    1    0           1.0000        -0.183750        -5.0000
+
+"""
+
+
+def test_a_shell_in_the_window_is_logged_as_such(make_synthetic_structure, tmp_path, fake_aims_run, caplog):
+    """A shallow candidate whose (H, S) energy is above the window: dropped first, 'in the window', no number."""
+    structure = deep_coupled(make_synthetic_structure(), MO_S, 50.0, scale=1.0)
+    aims = fake_aims_run(tmp_path / "aims")
+    (aims / "aims.out").write_text(SHALLOW_S_AIMS_OUT)
+    with caplog.at_level("INFO", logger="hamilflow.projection.auto_plan"):
+        report = auto_removal_plan([("s", aims, structure.path)], tier=3.0).report
+    first = report["iterations"][0]
+    (coupling,) = first["checks"]["s"]["shell_coupling_eV"]
+    assert coupling["in_window"] is True
+    assert first["dropped"]["in_window"] is True and first["dropped"]["options"][0]["in_window"] is True
+    assert "dropping Mo 1s (1s), in the window" in caplog.text
+    assert report["shell_energy_check"]["s"][0]["ok"] is None  # 15 eV deep: not enforced

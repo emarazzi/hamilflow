@@ -95,8 +95,12 @@ MIN_S_RR_EIGENVALUE = 1e-6
 # its free-atom level (that offset is the atom's SCF shift), the other removed shells within the same limit of their
 # level plus the shift. It catches a Delta H = H - H0 converted without its hamiltonian0.h5 (on-site energies near 0, not at the
 # core levels) and selectors pointing at the wrong basis shell.
+# Only shells at least this deep are held to it: valence-like shells (S 3s, C 2s, ...) sit several eV, up to ~15 eV,
+# away from their free-atom level in a solid (neighbours' potential), so they are only reported. The energies are
+# those of the R = 0 (on-site) blocks, without the Bloch sum over periodic images.
 SHELL_ENERGY_TOLERANCE_EV = 5.0
 SHELL_ENERGY_TOLERANCE_FRACTION = 0.1
+SHELL_ENERGY_CHECK_MIN_DEPTH_EV = 30.0
 
 # What the check ran on (the "hamiltonian" field of its result)
 HAMILTONIAN_H0 = "H0 (hamiltonian0.h5)"
@@ -471,22 +475,33 @@ def _load_h0_and_s(deeph_dir: Path, require_h0: bool):
     return h_obj, s_obj, h_file, kind
 
 
+def _dense_r0(obj) -> np.ndarray:
+    """The dense R = 0 (home cell) block of a loaded :class:`SparseAOMatrixObj`."""
+    r0 = np.nonzero((np.asarray(obj.Rijk_list) == 0).all(axis=1))[0]
+    out = np.zeros((obj._mat_dim, obj._mat_dim), dtype=np.asarray(obj._entries_expanded).dtype)
+    if len(r0):
+        mask = obj._entry_r_index == r0[0]
+        np.add.at(out, (obj._entry_row[mask], obj._entry_col[mask]), obj._entries_expanded[mask])
+    return out
+
+
 def _check_shell_energies(
-    h_obj, s_obj, k, rm, atom_shells, free_atom_levels, deeph_dir
+    h_obj, s_obj, rm, atom_shells, free_atom_levels, deeph_dir
 ) -> list[dict[str, Any]]:
     """
-    On-site energies of the removed shells at ``k`` against their free-atom levels, per atom; raise if off.
+    On-site (R = 0) energies of the removed shells against their free-atom levels, per atom; raise if off.
 
     The SCF potential shifts all core levels of an atom by about the same amount (several eV in ionic
-    compounds), so the shift is estimated from the atom's deepest removed shell, which only has to be within
-    max(``SHELL_ENERGY_TOLERANCE_EV``, ``SHELL_ENERGY_TOLERANCE_FRACTION`` x its depth) (a Delta H puts it near
-    0, off by ~ its whole depth). The other removed shells of the atom must then be within the same limit of
-    their level plus that shift (catches swapped selectors).
+    compounds), so the shift is estimated from the atom's deepest removed shell. Every shell at least
+    ``SHELL_ENERGY_CHECK_MIN_DEPTH_EV`` deep must be within max(``SHELL_ENERGY_TOLERANCE_EV``,
+    ``SHELL_ENERGY_TOLERANCE_FRACTION`` x depth): the deepest one of its free-atom level (a Delta H puts it near 0,
+    off by ~ its whole depth), the others of their level plus the shift (catches swapped selectors). Shallower
+    shells, and all shells of an atom whose deepest removed shell is shallower, are reported with ``ok`` None.
     """
     if free_atom_levels is None or not rm:
         return []
-    Hk = h_obj._dense_k(k)
-    Sk = s_obj._dense_k(k)
+    H0 = _dense_r0(h_obj)
+    S0 = _dense_r0(s_obj)
     out = []
     bad = []
     for atom_index, atom in sorted(atom_shells.items()):
@@ -495,11 +510,12 @@ def _check_shell_energies(
         if not known:
             continue
         known.sort(key=lambda item: free_atom_levels[(el, item[0])][0])  # deepest first
+        atom_enforced = free_atom_levels[(el, known[0][0])][1] >= SHELL_ENERGY_CHECK_MIN_DEPTH_EV
         shift = None
         for sel, rows in known:
             level, depth = free_atom_levels[(el, sel)]
             g = [rm[r] for r in rows]
-            onsite = float(np.mean(scipy.linalg.eigh(Hk[np.ix_(g, g)], Sk[np.ix_(g, g)], eigvals_only=True)))
+            onsite = float(np.mean(scipy.linalg.eigh(H0[np.ix_(g, g)], S0[np.ix_(g, g)], eigvals_only=True)))
             deepest = shift is None
             if deepest:  # the deepest shell: sets the atom's shift
                 shift = onsite - level
@@ -507,11 +523,13 @@ def _check_shell_energies(
             else:
                 diff = onsite - level - shift
             threshold = max(SHELL_ENERGY_TOLERANCE_EV, SHELL_ENERGY_TOLERANCE_FRACTION * depth)
+            enforced = atom_enforced and depth >= SHELL_ENERGY_CHECK_MIN_DEPTH_EV
             entry = {"atom_index": atom_index, "element": el, "shell": sel, "free_atom_energy_eV": level,
-                     "onsite_energy_eV": onsite, "atom_shift_eV": shift, "difference_eV": diff,
-                     "threshold_eV": threshold, "sets_shift": deepest, "ok": abs(diff) <= threshold}
+                     "depth_eV": depth, "onsite_energy_eV": onsite, "atom_shift_eV": shift, "difference_eV": diff,
+                     "threshold_eV": threshold, "sets_shift": deepest,
+                     "ok": bool(abs(diff) <= threshold) if enforced else None}
             out.append(entry)
-            if not entry["ok"]:
+            if entry["ok"] is False:
                 what = "shift" if deepest else "after the atom's shift"
                 bad.append(f"atom {atom_index} {el} {sel}: on-site {onsite:.2f} eV vs free atom {level:.2f} eV "
                            f"({what} {diff:+.2f} eV, limit {threshold:.2f} eV)")
@@ -557,9 +575,10 @@ def check_removal_plan(
     shell's (H, S) on-site eigenvalues and E_window the mean full energy of the window.
 
     ``free_atom_levels``: ``{(element, selector): (free-atom energy, depth below the HOMO)}`` (eV) of the removed
-    shells. At the first k-point the removed shells' on-site energies are then checked per atom (see
-    :func:`_check_shell_energies`: the deepest one sets the atom's shift, all within max(``SHELL_ENERGY_TOLERANCE_EV``,
-    ``SHELL_ENERGY_TOLERANCE_FRACTION`` x depth), the others after subtracting it), else
+    shells. The removed shells' on-site (R = 0) energies are then checked per atom (see
+    :func:`_check_shell_energies`: the deepest one sets the atom's shift; shells at least
+    ``SHELL_ENERGY_CHECK_MIN_DEPTH_EV`` deep within max(``SHELL_ENERGY_TOLERANCE_EV``,
+    ``SHELL_ENERGY_TOLERANCE_FRACTION`` x depth), the others after subtracting the shift), else
     ``ValueError`` (wrong Hamiltonian, e.g. a Delta H without its H0, or wrong selectors); the comparison is in
     ``shell_energy_check``.
     """
@@ -579,9 +598,11 @@ def check_removal_plan(
     occupation = float(info["occupation"])
     n_occ = math.ceil(occupation / 2 - 1e-9)
     n_val = n_occ - n_rm
-    if n_val < 0:
-        raise ValueError(f"{deeph_dir}: the plan removes {n_rm} orbitals but there are only {n_occ} occupied bands")
-    n_window = min(n_val + math.ceil(window_factor * n_val), len(keep))
+    failure = None
+    if n_val <= 0:  # nothing left to compare: a failed check, so that the loop drops a shell
+        failure = (f"the plan removes {n_rm} orbitals, not fewer than the {n_occ} occupied bands: "
+                   "no valence band is left to compare")
+    n_window = max(0, min(n_val + math.ceil(window_factor * n_val), len(keep)))
 
     if kpoints is None:
         r_span = h_obj.Rijk_list.max(axis=0) - h_obj.Rijk_list.min(axis=0) + 1
@@ -602,17 +623,17 @@ def check_removal_plan(
             if rows not in shells[(sh["element"], sh["shell"])]:
                 shells[(sh["element"], sh["shell"])].append(rows)
 
-    shell_check = _check_shell_energies(h_obj, s_obj, ks[0], rm, atom_shells, free_atom_levels, deeph_dir)
+    shell_check = _check_shell_energies(h_obj, s_obj, rm, atom_shells, free_atom_levels, deeph_dir)
 
     max_err = 0.0
     max_diff = -math.inf
     per_k = []
     coupling: dict[tuple[str, str], float] = dict.fromkeys(shells, 0.0)
     shell_energy: dict[tuple[str, str], float] = {}
+    in_window: dict[tuple[str, str], bool] = dict.fromkeys(shells, False)
     index_shift = True
     s_rr_min = math.inf
-    failure = None
-    for k in ks:
+    for k in ks if failure is None else []:
         Hk = h_obj._dense_k(k)
         Sk = s_obj._dense_k(k)
         e_full, c_full = scipy.linalg.eigh(Hk, Sk)
@@ -655,7 +676,10 @@ def check_removal_plan(
                                                   eigvals_only=True))
                     )
                     shell_energy[key] = e_shell
-                    gap = max(e_window - e_shell, 1e-3)
+                    gap = e_window - e_shell
+                    if gap < 1e-3:  # the shell lies in the window: no perturbative estimate, rank it first
+                        in_window[key] = True
+                        gap = 1e-3
                     coupling[key] = max(coupling[key], float(np.sum(np.abs(W[rows]) ** 2)) / gap)
 
         diff = e_red[:n_window] - e_kept_full[:n_window]
@@ -689,7 +713,9 @@ def check_removal_plan(
         "shell_energy_check": shell_check,
         "kpoints": per_k,
         "shell_coupling_eV": [
-            {"element": el, "shell": sel, "coupling_eV": coupling[(el, sel)], "energy_eV": shell_energy.get((el, sel))}
+            {"element": el, "shell": sel, "coupling_eV": coupling[(el, sel)], "energy_eV": shell_energy.get((el, sel)),
+             # the shell's energy is not below the window's mean: coupling_eV only ranks it (gap clamped to 1 meV)
+             "in_window": in_window[(el, sel)]}
             for el, sel in sorted(shells)
         ],
     }
@@ -829,22 +855,22 @@ def auto_removal_plan(
             if not removed.get(el):
                 continue
             shell = removed[el][-1]  # the shallowest removed shell of the element
-            score = max(
-                (sc["coupling_eV"] for name in failing for sc in checks[name]["shell_coupling_eV"]
-                 if sc["element"] == el and sc["shell"] == shell.selector),
-                default=0.0,
-            )
-            options.append((score, -shell.depth_eV, el, shell))
+            entries = [sc for name in failing for sc in checks[name]["shell_coupling_eV"]
+                       if sc["element"] == el and sc["shell"] == shell.selector]
+            score = max((sc["coupling_eV"] for sc in entries), default=0.0)
+            options.append((score, -shell.depth_eV, el, shell, any(sc["in_window"] for sc in entries)))
         if not options:  # cannot happen: a structure with nothing removed is exact
             raise RuntimeError(f"[auto plan] {failing} fail with nothing left to drop")
-        score, _, el, shell = max(options, key=lambda o: (o[0], o[1], o[2]))
+        score, _, el, shell, shell_in_window = max(options, key=lambda o: (o[0], o[1], o[2]))
         removed[el] = removed[el][:-1]
         if not removed[el]:
             del removed[el]
         iteration["dropped"] = {"element": el, "shell": shell.selector, "level": shell.level, "coupling_eV": score,
+                                "in_window": shell_in_window,
                                 "options": [{"element": o[2], "shell": o[3].selector, "level": o[3].level,
-                                             "coupling_eV": o[0]} for o in options]}
-        logger.info(f"[auto plan] dropping {el} {shell.level} ({shell.selector}), coupling {score:.3g} eV")
+                                             "coupling_eV": o[0], "in_window": o[4]} for o in options]}
+        logger.info(f"[auto plan] dropping {el} {shell.level} ({shell.selector}), "
+                    + ("in the window" if shell_in_window else f"coupling {score:.3g} eV"))
 
     final = iterations[-1]
     comment = [
