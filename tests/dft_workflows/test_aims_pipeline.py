@@ -198,6 +198,20 @@ def make_fake_run_aims(case: PipelineCase):
     return fake_run_aims
 
 
+def patch_run_aims(monkeypatch, fake) -> None:
+    """
+    Replace run_aims everywhere it was bound by name: atomate2's own modules and hamilflow's OvlOnlyAimsMaker
+    (``from atomate2.aims.run import run_aims`` at import time, so patching atomate2.aims.run alone misses it).
+    """
+    import atomate2.aims.jobs.base
+    import atomate2.aims.run
+
+    import hamilflow.dft_workflows.aims_makers
+
+    for module in (atomate2.aims.run, atomate2.aims.jobs.base, hamilflow.dft_workflows.aims_makers):
+        monkeypatch.setattr(module, "run_aims", fake)
+
+
 # --- the pipeline run -------------------------------------------------------------------------------------------
 
 
@@ -221,12 +235,7 @@ def pipeline_run(request, tmp_path, monkeypatch) -> PipelineRun:
     if request.param == "real":
         require_aims_cmd()
     else:
-        import atomate2.aims.jobs.base
-        import atomate2.aims.run
-
-        fake = make_fake_run_aims(case)
-        monkeypatch.setattr(atomate2.aims.run, "run_aims", fake)
-        monkeypatch.setattr(atomate2.aims.jobs.base, "run_aims", fake)
+        patch_run_aims(monkeypatch, make_fake_run_aims(case))
 
     run_locally(build_pipeline(tmp_path, case), root_dir=tmp_path / "jobs", create_folders=True, ensure_success=True)
     return PipelineRun(tmp_path, case)
@@ -340,15 +349,12 @@ def test_h0_run_gives_delta_h_and_h0_that_add_up_to_h_at_every_stage(tmp_path, m
     The same recorded run without and with an H0 file: conversion (real deepx_dock) and both projections of the
     second give Delta H and H0 whose sum is the first's H, and H0 is H0_SCALE times it (everything is linear in H).
     """
-    import atomate2.aims.jobs.base
-    import atomate2.aims.run
     from jobflow.managers.local import run_locally
 
     from hamilflow._constants import DEEPX_HAMILTONIAN0_FILENAME
 
     for name, fake in (("plain", make_fake_run_aims(CASE)), ("h0", make_fake_run_aims_with_h0(CASE))):
-        monkeypatch.setattr(atomate2.aims.run, "run_aims", fake)
-        monkeypatch.setattr(atomate2.aims.jobs.base, "run_aims", fake)
+        patch_run_aims(monkeypatch, fake)
         root = tmp_path / name
         (root / "jobs").mkdir(parents=True)
         run_locally(build_pipeline(root, CASE), root_dir=root / "jobs", create_folders=True, ensure_success=True)
@@ -408,15 +414,11 @@ def test_auto_removal_plan_pipeline(tmp_path, monkeypatch, overlap_only, keep_h0
     Mocked FHI-aims: the flow makes the C 1s plan (light C: the hydrogenic 2s comes before the atomic 2s, the
     atomic 1s is the first s) from the representative's own conversion and projects with it.
     """
-    import atomate2.aims.jobs.base
-    import atomate2.aims.run
     from jobflow.managers.local import run_locally
 
     from hamilflow._constants import DEEPX_HAMILTONIAN0_FILENAME
 
-    fake = make_fake_run_aims(CASE)
-    monkeypatch.setattr(atomate2.aims.run, "run_aims", fake)
-    monkeypatch.setattr(atomate2.aims.jobs.base, "run_aims", fake)
+    patch_run_aims(monkeypatch, make_fake_run_aims(CASE))
     (tmp_path / "jobs").mkdir()
     responses = run_locally(
         build_auto_plan_pipeline(tmp_path, CASE, overlap_only, keep_h0), root_dir=tmp_path / "jobs", create_folders=True,
